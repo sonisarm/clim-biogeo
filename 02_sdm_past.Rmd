@@ -1,0 +1,3710 @@
+---
+title: "Bethencourtia: historical habitat suitability and palaeoclimatic reconstruction"
+output: html_document
+date: "2026-10-14"
+---
+
+# SDM PAST
+
+Citation: CHELSA-TraCE21k – high-resolution (1 km) downscaled transient temperature and precipitation data since the Last Glacial Maximum
+Karger, D. N., Nobis, M. P., Normand, S., Graham, C. H., & Zimmermann, N. E. (2023). Climate of the Past, 19, 439–456.
+
+Source of files: https://envicloud.wsl.ch/#/?bucket=https%3A%2F%2Fos.zhdk.cloud.switch.ch%2Fchelsa01%2F&prefix=chelsa_trace21k%2Fglobal%2Fbioclim%2F
+
+
+**Methodology followed:**
+***Palaeoclimatic reconstruction and historical species distribution modelling***
+
+Historical climatic conditions were reconstructed using CHELSA-TraCE21k (Karger et al., 2023), a global palaeoclimatic dataset providing bioclimatic variables at approximately 1-km spatial resolution and centennial temporal intervals over the past 22,000 years. Five historical time slices were selected to represent distinct phases of late Quaternary climatic change: the Last Glacial Maximum (LGM; ~22 ka BP), the late-glacial period preceding the Bølling–Allerød warming (~14.9 ka BP), the Younger Dryas (~12.5 ka BP), the early Holocene (~8 ka BP) and the late Holocene (~3 ka BP). These intervals were chosen to encompass contrasting glacial and interglacial conditions, including the abrupt cooling associated with the Younger Dryas, and to examine potential shifts in habitat suitability during major climatic transitions.
+
+To retain the fine-scale environmental heterogeneity represented in the present-day species distribution models (SDMs), palaeoclimatic predictors were reconstructed on the original 100-m CanaryClim grid using a delta-change approach. Species-specific climatic predictors comprised mean annual temperature (BIO01), mean diurnal temperature range (BIO02), annual precipitation (BIO12) and precipitation of the driest month (BIO14) for *Bethencourtia palmensis*; isothermality (BIO03) and annual precipitation (BIO12) for *B. hermosae*; and temperature seasonality (BIO04) and annual precipitation (BIO12) for *B. rupicola*. Terrain slope was retained as a time-invariant predictor for all three species.
+
+Historical climatic anomalies were calculated relative to the most recent CHELSA-TraCE21k time slice (identifier 20; 0 years BP, approximately 1950 CE) and applied to the present-day CanaryClim climatology (1979–2013). This reference was selected as the closest available temporal approximation to the CanaryClim baseline, although the two datasets represent different climatic periods. Accordingly, the reconstructions assume that climate changes simulated relative to the CHELSA reference can be transferred to the more recent CanaryClim climatology. Historical anomalies were calculated at the native CHELSA resolution and spatially interpolated to the 100-m CanaryClim grid using bilinear interpolation.
+
+For mean annual temperature (BIO01) and mean diurnal temperature range (BIO02), absolute historical anomalies were added to the corresponding CanaryClim values. Annual precipitation (BIO12) was reconstructed using multiplicative change factors, calculated as the ratio of historical to reference-period CHELSA precipitation and subsequently applied to the present-day CanaryClim values. For driest-month precipitation (BIO14), additive anomalies were used to avoid unstable proportional changes where reference precipitation approached zero, and reconstructed negative values were constrained to zero. Isothermality (BIO03) and temperature seasonality (BIO04) were reconstructed using additive anomalies after harmonizing the scaling of the CHELSA and CanaryClim predictors.
+
+Reconstructions were restricted to present-day island boundaries, encompassing Tenerife and La Palma for *B. palmensis* and La Gomera for *B. hermosae* and *B. rupicola*. Although the reconstructed predictors retained the 100-m CanaryClim grid, their temporal anomalies originated from the approximately 1-km CHELSA-TraCE21k simulations. Thus, the reconstructions preserved present-day fine-scale climatic heterogeneity without introducing independently resolved palaeoclimatic variation at 100 m. Historical changes in coastlines and topography were not explicitly incorporated.
+
+Historical habitat suitability was estimated by projecting the previously calibrated species-specific SDMs onto the reconstructed environmental conditions using the `biomod2` framework. The original generalized linear models (GLM), generalized boosted models (GBM) and random forests (RF) were retained, together with their spatial cross-validation structure and ensemble specifications. For each species, ensemble predictions were generated using a performance-weighted mean (EMwmean) of individual models with validation True Skill Statistic (TSS) values ≥ 0.8. Environmental extrapolation was assessed by identifying cells containing predictor values outside the environmental ranges represented during model calibration. Historical predictions were interpreted as estimates of potential climatic habitat suitability rather than direct evidence of historical species occupancy.
+
+
+
+# Load libraries and define species
+```{r setup, include=FALSE, message=FALSE}
+#devtools::install_github("biomodhub/biomod2")
+library(biomod2)
+library(terra)
+library(sf)
+library(dplyr)
+library(ggplot2)
+library(readxl)
+# Set an absolute project root once; subsequent working-directory changes
+# (e.g. during BIOMOD2 fitting) must not change the input/output root.
+Sys.setenv(BETHENCOURTIA_ROOT = normalizePath(
+  Sys.getenv("BETHENCOURTIA_ROOT", unset = "."),
+  winslash = "/", mustWork = TRUE
+))
+
+
+spp <- "brup"   # "bpalm", "bherm", "brup"
+
+target_species <- c("bpalm", "bherm", "brup")
+
+```
+
+# Download past data from CHELSA-TraCE21k (do only once)
+```{r download_past_data_only_once_02}
+# DOWNLOAD CHELSA-TRACE21K FILES
+paleo_dir <- file.path(normalizePath(Sys.getenv("BETHENCOURTIA_ROOT", unset = "."), winslash = "/", mustWork = TRUE), "SDM_past")
+
+dir.create(paleo_dir, recursive = TRUE, showWarnings = FALSE)
+
+# Read download links
+urls <- trimws(readLines(
+  file.path(paleo_dir, "envidatS3paths.txt")
+))
+
+urls <- urls[nzchar(urls)]
+
+cat("Files to download:", length(urls), "\n")
+
+# Allow large downloads
+options(timeout = 3600)
+
+for (i in seq_along(urls)) {
+
+  filename <- basename(urls[i])
+  destination <- file.path(paleo_dir, filename)
+
+  # Skip files already downloaded
+  if (file.exists(destination) &&
+      file.size(destination) > 0) {
+    cat("Already exists:", filename, "\n")
+    next
+  }
+
+  cat("\nDownloading", i, "/", length(urls),
+      ":", filename, "\n")
+
+  success <- tryCatch({
+    download.file(
+      url = urls[i],
+      destfile = destination,
+      mode = "wb",
+      method = "libcurl",
+      quiet = FALSE
+    )
+    TRUE
+  }, error = function(e) {
+    message("Download failed: ", conditionMessage(e))
+    FALSE
+  })
+
+  # Remove incomplete downloads
+  if (!success || !file.exists(destination) ||
+      file.size(destination) == 0) {
+    if (file.exists(destination)) file.remove(destination)
+  }
+}
+
+cat("\nDownload process finished.\n")
+
+```
+
+
+# Reconstruct historical predictors and supplementary climate maps
+
+Generate historical predictor stacks and comparable figures for each species and island using the present-day 100-m grid.
+
+*Verification of BIO03 and BIO04 scaling between CHELSA-TraCE21k and CanaryClim.* Prior to paleoclimatic reconstruction, we examined the consistency of BIO03 (isothermality) and BIO04 (temperature seasonality) between CHELSA-TraCE21k and CanaryClim. For BIO03, recalculation from CHELSA BIO02 and BIO07, after correcting an apparent 273.15 K offset in BIO07, yielded a mean of 15.21%, closely matching the original CHELSA BIO03 (15.55%), with a mean difference of −0.33 percentage points. For BIO04, the mean CHELSA values for the reference period and Last Glacial Maximum were 200.13 and 103.17, respectively, compared with 299.95 for present-day CanaryClim. These magnitudes are consistent with both datasets expressing temperature seasonality as the standard deviation of monthly temperatures multiplied by 100. Accordingly, a scaling factor of 1 was provisionally adopted for the BIO03 and BIO04 anomalies applied to CanaryClim. Although these checks support the assumed scaling conventions, definitive verification of BIO04 would require comparison with independently calculated monthly temperature standard deviations.
+
+
+Select the species in the setup chunk before running reconstruction.
+```{r plot_supp_03}
+
+
+species_settings <- list(
+  bpalm = list(name = "Bethencourtia palmensis", islands = c("LP", "TF"),
+               climate = c("bio_01", "bio_02", "bio_12", "bio_14"), topo = "Slope"),
+  bherm = list(name = "Bethencourtia hermosae", islands = "LG",
+               climate = c("bio_03", "bio_12"), topo = "Slope"),
+  brup = list(name = "Bethencourtia rupicola", islands = "LG",
+              climate = c("bio_04", "bio_12"), topo = "Slope")
+)
+if (!spp %in% names(species_settings)) stop("Species not recognized: ", spp)
+settings <- species_settings[[spp]]
+
+# Variable-scale harmonization for BIO03/BIO04.
+# NULL = deliberately stop before producing unverified reconstructions.
+# After inspecting CHELSA and CanaryClim units, set an EXPLICIT factor.
+# Multiplies CHELSA (past - reference) to match present CanaryClim units.
+# Example ONLY: if CHELSA BIO04 is degrees C and CanaryClim BIO04
+# is 100 x standard deviation in degrees C, choose 100.
+# Never choose a factor just to make the maps look plausible.
+scale_factor <- c(bio_01 = 1, bio_02 = 1, bio_12 = 1, bio_14 = 1,
+                  bio_03 = 1, bio_04 = 1)
+
+# PART 2: EXECUTION — SAME CODE FOR ALL SPECIES
+work_dir <- normalizePath(Sys.getenv("BETHENCOURTIA_ROOT", unset = "."), winslash = "/", mustWork = TRUE)
+paleo_dir <- file.path(work_dir, "SDM_past")
+out_dir <- file.path(paleo_dir, paste0(spp, "_paleoclimate_100m"))
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+present_file <- file.path(work_dir, "SDM_presente", spp, "predictors_present.tif")
+if (!file.exists(present_file)) stop("Missing present predictors: ", present_file)
+present <- terra::rast(present_file)
+variables <- settings$climate
+required <- c(variables, settings$topo)
+if (!all(required %in% names(present)))
+  stop("Missing present predictors: ", paste(setdiff(required, names(present)), collapse = ", "))
+
+veg_dir <- file.path(work_dir, "data/environment/Vegetacion")
+mask_paths <- c(LP = file.path(veg_dir, "LPVEGREAL/lpmvreal.shp"),
+                TF = file.path(veg_dir, "TFVEGREAL/tfmvreal.shp"),
+                LG = file.path(veg_dir, "LGVEGREAL/lgmvreal.shp"))
+islands <- lapply(mask_paths[settings$islands], function(f) {
+  if (!file.exists(f)) stop("Missing island boundary: ", f)
+  terra::aggregate(terra::vect(f))
+})
+
+
+reference_id <- "0020"
+past_ids <- c("-010", "-060", "-105", "-129", "-200")
+
+# Check that all required CHELSA files exist
+chelsa_ids <- c(reference_id, past_ids)
+
+for (v in settings$climate) {
+  for (id in chelsa_ids) {
+
+    filename <- paste0(
+      "CHELSA_TraCE21k_",
+      gsub("_", "", v),
+      "_", id, "_V.1.0.tif"
+    )
+
+    filepath <- file.path(paleo_dir, filename)
+
+    if (!file.exists(filepath)) {
+      stop("Missing CHELSA file: ", filepath)
+    }
+  }
+}
+
+message("All required CHELSA files found.")
+
+
+periods <- c("Present", past_ids)
+
+labels <- c(
+  Present = "Present",
+  "-010" = "3 ka BP",
+  "-060" = "8 ka BP",
+  "-105" = "12.5 ka BP (Younger Dryas)",
+  "-129" = "14.9 ka BP",
+  "-200" = "22 ka BP (LGM)"
+)
+
+var_labels <- c(bio_01 = "BIO01: Mean annual temperature (°C)",
+                bio_02 = "BIO02: Mean diurnal range (°C)",
+                bio_03 = "BIO03: Isothermality (%)",
+                bio_04 = "BIO04: Temperature seasonality (SDx100)",
+                bio_12 = "BIO12: Annual precipitation (mm)",
+                bio_14 = "BIO14: Driest-month precipitation (mm)")
+island_labels <- c(LP = "La Palma", TF = "Tenerife", LG = "La Gomera")
+
+chelsa_path <- function(variable, id) {
+  p <- file.path(paleo_dir, paste0("CHELSA_TraCE21k_", gsub("_", "", variable),
+                                   "_", id, "_V.1.0.tif"))
+  if (!file.exists(p)) stop("Missing CHELSA TIFF: ", p)
+  p
+}
+
+present_island <- function(variable, island) {
+  r <- present[[variable]]
+  boundary <- terra::project(island, terra::crs(r))
+  r <- terra::mask(terra::crop(r, boundary), boundary)
+  names(r) <- variable
+  r
+}
+
+crop_global <- function(r, island) {
+  boundary <- terra::project(island, terra::crs(r))
+  terra::crop(r, terra::extend(terra::ext(boundary), 0.1))
+}
+
+reconstruct <- function(variable, id, island, baseline) {
+  past <- crop_global(terra::rast(chelsa_path(variable, id)), island)
+  ref <- crop_global(terra::rast(chelsa_path(variable, reference_id)), island)
+  if (!terra::compareGeom(past, ref, stopOnError = FALSE))
+    stop("Historical/reference CHELSA grids differ: ", variable)
+
+  if (variable %in% c("bio_01", "bio_02", "bio_03", "bio_04", "bio_14")) {
+    factor <- unname(scale_factor[variable])
+    if (!is.finite(factor)) {
+      cat("\nCHECK SCALE FOR ", variable, " (", spp, ")\n", sep = "")
+      print(terra::global(baseline, "range", na.rm = TRUE))
+      print(terra::global(ref, "range", na.rm = TRUE))
+      print(grep("variable_unit|Scale:|variable_long_name", terra::describe(
+        terra::rast(chelsa_path(variable, reference_id)), meta = TRUE), value = TRUE))
+      stop("Set scale_factor['", variable,
+           "'] after checking definitions and units; see note above.")
+    }
+    delta <- (past - ref) * factor
+    projected_delta <- terra::project(delta, baseline, method = "bilinear")
+    result <- baseline + projected_delta
+    if (variable == "bio_14") result <- terra::ifel(result < 0, 0, result)
+    if (variable == "bio_03") result <- terra::clamp(result, lower = 0, upper = 100,
+                                                    values = TRUE)
+    if (variable == "bio_04") result <- terra::ifel(result < 0, 0, result)
+  } else if (variable == "bio_12") {
+    # Ratio avoids mixing rainfall units, PROVIDED both CHELSA rasters
+    # have the same units and decoded scaling.
+    ref_min <- terra::global(ref, "min", na.rm = TRUE)[1, 1]
+    if (!is.finite(ref_min) || ref_min <= 0)
+      stop("BIO12 reference has zero/negative rainfall; inspect before calculating ratios.")
+    change <- past / ref
+    projected_change <- terra::project(change, baseline, method = "bilinear")
+    result <- terra::ifel(baseline * projected_change < 0, 0,
+                          baseline * projected_change)
+  } else stop("No reconstruction method for ", variable)
+
+  result <- terra::ifel(!is.na(baseline), result, NA)
+  names(result) <- variable
+  result
+}
+
+# Generate individual maps and predictor stacks for each island/time.
+for (island_name in names(islands)) {
+  island <- islands[[island_name]]
+  dir_out <- file.path(out_dir, island_name)
+  dir.create(dir_out, recursive = TRUE, showWarnings = FALSE)
+  message("ISLAND: ", island_name, " | SPECIES: ", spp)
+  maps <- setNames(vector("list", length(variables)), variables)
+
+  for (v in variables) {
+    baseline <- present_island(v, island)
+    maps[[v]] <- list(Present = baseline)
+    for (id in past_ids) {
+      message("  ", v, " / ", id)
+      maps[[v]][[id]] <- reconstruct(v, id, island, baseline)
+    }
+    for (period in periods) {
+      terra::writeRaster(maps[[v]][[period]],
+        file.path(dir_out, paste0(spp, "_", v, "_", period, "_100m.tif")),
+        overwrite = TRUE, gdal = "COMPRESS=LZW")
+    }
+  }
+
+  # Stack includes unchanged present-day Slope.
+  slope <- present_island("Slope", island)
+  for (period in periods) {
+    layers <- c(lapply(variables, function(v) maps[[v]][[period]]), list(slope))
+    stack <- do.call(c, layers)
+    names(stack) <- c(variables, "Slope")
+    terra::writeRaster(stack,
+      file.path(dir_out, paste0(spp, "_predictors_", period, "_100m.tif")),
+      overwrite = TRUE, gdal = "COMPRESS=LZW")
+  }
+
+# Figure: one row per species-specific variable,
+# six time points (present + five historical periods).
+  fig <- file.path(out_dir, paste0("Supplementary_", spp, "_", island_name,
+                                   "_paleoclimate.pdf"))
+grDevices::pdf(
+  fig,
+  width = 21,
+  height = max(6, 2.5 * length(variables) + 1)
+)
+
+old <- par(no.readonly = TRUE)
+  par(mfrow = c(length(variables), length(periods)),
+      mar = c(1.2, 1.2, 2.2, 2.4), oma = c(1, 5.2, 3.2, 1))
+  for (v in variables) {
+    value_range <- range(unlist(lapply(periods, function(id)
+      as.numeric(terra::global(maps[[v]][[id]], "range", na.rm = TRUE)[1, ]))),
+      na.rm = TRUE)
+    if (v %in% c("bio_01", "bio_02", "bio_03", "bio_04")) {
+      # Low values yellow; HIGH values dark red.
+      cols <- rev(grDevices::hcl.colors(100, "YlOrRd"))
+    } else {
+      # Low values pale blue; HIGH values dark blue.
+      cols <- rev(grDevices::hcl.colors(100, "Blues"))
+    }
+    for (id in periods) {
+      terra::plot(maps[[v]][[id]], col = cols, range = value_range,
+                  axes = FALSE, main = if (v == variables[1]) labels[[id]] else "",
+                  legend = TRUE, cex.main = 0.85)
+      if (id == "Present")
+        mtext(var_labels[[v]], side = 2, line = 1.5, cex = 0.65)
+    }
+  }
+  mtext(paste0(settings$name, " — ", island_labels[[island_name]],
+               "\nPresent and reconstructed historical bioclimatic predictors (100-m grid)"),
+        side = 3, outer = TRUE, line = 0.6, font = 2, cex = 1.1)
+  par(old)
+  grDevices::dev.off()
+  message("Saved figure: ", fig)
+}
+message("DONE: ", spp, " | outputs: ", out_dir)
+
+```
+
+
+
+```{r plot_supp_common_legend_tarda_15_min_04}
+
+species_settings <- list(
+  bpalm = list(name = "Bethencourtia palmensis", islands = c("LP", "TF"),
+               climate = c("bio_01", "bio_02", "bio_12", "bio_14"), topo = "Slope"),
+  bherm = list(name = "Bethencourtia hermosae", islands = "LG",
+               climate = c("bio_03", "bio_12"), topo = "Slope"),
+  brup = list(name = "Bethencourtia rupicola", islands = "LG",
+              climate = c("bio_04", "bio_12"), topo = "Slope")
+)
+stopifnot(spp %in% names(species_settings))
+settings <- species_settings[[spp]]
+
+# Choose FALSE to ONLY REDRAW figures using TIFFs already on disk.
+# This is useful if you are changing colours/legends only.
+rebuild_climate_tifs <- FALSE
+
+# Use CHELSA file identifier EXACTLY as it is saved on your computer.
+# Reference file identifier used in this study: "0020"; adjust only if the source filename differs.
+reference_id <- "0020"
+past_ids <- c("-010", "-060", "-105", "-129", "-200")
+periods <- c("Present", past_ids)
+
+# For BIO03 and BIO04: explicitly verify CHELSA/CanaryClim scaling before
+# reconstructing. NA deliberately blocks potentially invalid reconstructions.
+scale_factor <- c(bio_01 = 1, bio_02 = 1, bio_03 = 1,
+                  bio_04 = 1, bio_12 = 1, bio_14 = 1)
+
+# ============================================================================
+# PART 2. PATHS AND INITIAL CHECKS
+# ============================================================================
+work_dir <- normalizePath(Sys.getenv("BETHENCOURTIA_ROOT", unset = "."), winslash = "/", mustWork = TRUE)
+paleo_dir <- file.path(work_dir, "SDM_past")
+out_dir <- file.path(paleo_dir, paste0(spp, "_paleoclimate_100m"))
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+variables <- settings$climate
+required <- c(variables, settings$topo)
+
+labels <- c(Present = "Present", "-010" = "3 ka BP",
+            "-060" = "8 ka BP", "-105" = "12.5 ka BP (Younger Dryas)",
+            "-129" = "14.9 ka BP", "-200" = "22 ka BP (LGM)")
+var_labels <- c(bio_01 = "BIO01: Mean annual temperature (°C)",
+                bio_02 = "BIO02: Mean diurnal range (°C)",
+                bio_03 = "BIO03: Isothermality (%)",
+                bio_04 = "BIO04: Temperature seasonality (verify units)",
+                bio_12 = "BIO12: Annual precipitation (mm)",
+                bio_14 = "BIO14: Driest-month precipitation (mm)")
+island_labels <- c(LP = "La Palma", TF = "Tenerife", LG = "La Gomera")
+
+# Every file is read independently from disk, so no previous R chunks are needed.
+climate_tif <- function(island_name, v, id) {
+  file.path(out_dir, island_name,
+            paste0(spp, "_", v, "_", id, "_100m.tif"))
+}
+stack_tif <- function(island_name, id) {
+  file.path(out_dir, island_name,
+            paste0(spp, "_predictors_", id, "_100m.tif"))
+}
+chelsa_path <- function(v, id) {
+  file.path(paleo_dir,
+            paste0("CHELSA_TraCE21k_", gsub("_", "", v), "_", id, "_V.1.0.tif"))
+}
+
+# ============================================================================
+# PART 3. CLIMATE RECONSTRUCTION - OPTIONAL
+# ============================================================================
+if (rebuild_climate_tifs) {
+  present_file <- file.path(work_dir, "SDM_presente", spp, "predictors_present.tif")
+  if (!file.exists(present_file)) stop("Missing CanaryClim predictors: ", present_file)
+  present <- terra::rast(present_file)
+  if (!all(required %in% names(present)))
+    stop("Missing present predictor(s): ", paste(setdiff(required, names(present)), collapse = ", "))
+
+  veg_dir <- file.path(work_dir,
+    "data/environment/Vegetacion")
+  mask_paths <- c(
+    LP = file.path(veg_dir, "LPVEGREAL/lpmvreal.shp"),
+    TF = file.path(veg_dir, "TFVEGREAL/tfmvreal.shp"),
+    LG = file.path(veg_dir, "LGVEGREAL/lgmvreal.shp")
+  )
+  islands <- lapply(mask_paths[settings$islands], function(f) {
+    if (!file.exists(f)) stop("Missing island boundary: ", f)
+    terra::aggregate(terra::vect(f))
+  })
+
+  for (v in variables) for (id in c(reference_id, past_ids)) {
+    f <- chelsa_path(v, id)
+    if (!file.exists(f)) stop("Missing CHELSA TIFF: ", f)
+  }
+  if (any(!is.finite(scale_factor[variables]))) {
+    stop("BIO03/BIO04 scale factors still unverified. Confirm them before rebuilding: ",
+         paste(variables[!is.finite(scale_factor[variables])], collapse = ", "))
+  }
+
+  present_island <- function(v, island) {
+    r <- present[[v]]
+    boundary <- terra::project(island, terra::crs(r))
+    r <- terra::mask(terra::crop(r, boundary), boundary)
+    names(r) <- v
+    r
+  }
+  crop_global <- function(r, island) {
+    boundary <- terra::project(island, terra::crs(r))
+    terra::crop(r, terra::extend(terra::ext(boundary), 0.1))
+  }
+  reconstruct <- function(v, id, island, baseline) {
+    past <- crop_global(terra::rast(chelsa_path(v, id)), island)
+    ref  <- crop_global(terra::rast(chelsa_path(v, reference_id)), island)
+    if (!terra::compareGeom(past, ref, stopOnError = FALSE))
+      stop("CHELSA past/reference geometries differ: ", v, ", ", id)
+
+    if (v %in% c("bio_01", "bio_02", "bio_03", "bio_04", "bio_14")) {
+      delta <- (past - ref) * unname(scale_factor[v])
+      delta <- terra::project(delta, baseline, method = "bilinear")
+      result <- baseline + delta
+      if (v == "bio_14" || v == "bio_04")
+        result <- terra::ifel(result < 0, 0, result)
+      if (v == "bio_03")
+        result <- terra::clamp(result, lower = 0, upper = 100, values = TRUE)
+    } else if (v == "bio_12") {
+      ref_min <- terra::global(ref, "min", na.rm = TRUE)[1, 1]
+      if (!is.finite(ref_min) || ref_min <= 0)
+        stop("Nonpositive CHELSA BIO12 reference. Check ratio construction.")
+      ratio <- terra::project(past / ref, baseline, method = "bilinear")
+      result <- terra::ifel(baseline * ratio < 0, 0, baseline * ratio)
+    } else stop("No reconstruction rule for ", v)
+    result <- terra::ifel(!is.na(baseline), result, NA)
+    names(result) <- v
+    result
+  }
+
+  for (island_name in names(islands)) {
+    island <- islands[[island_name]]
+    island_out <- file.path(out_dir, island_name)
+    dir.create(island_out, recursive = TRUE, showWarnings = FALSE)
+    message("Reconstructing ", spp, " | ", island_name)
+    maps <- setNames(vector("list", length(variables)), variables)
+
+    for (v in variables) {
+      baseline <- present_island(v, island)
+      maps[[v]] <- list(Present = baseline)
+      for (id in past_ids) {
+        message("  ", v, " / ", id)
+        maps[[v]][[id]] <- reconstruct(v, id, island, baseline)
+      }
+      for (id in periods) {
+        terra::writeRaster(maps[[v]][[id]], climate_tif(island_name, v, id),
+                           overwrite = TRUE, gdal = "COMPRESS=LZW")
+      }
+    }
+
+    slope <- present_island(settings$topo, island)
+    for (id in periods) {
+      stack <- do.call(c, c(lapply(variables, function(v) maps[[v]][[id]]), list(slope)))
+      names(stack) <- required
+      terra::writeRaster(stack, stack_tif(island_name, id),
+                         overwrite = TRUE, gdal = "COMPRESS=LZW")
+    }
+  }
+  message("Climate TIFFs rebuilt for ", spp)
+} else {
+  message("Figure-only mode: existing TIFFs will NOT be overwritten.")
+}
+
+# ============================================================================
+# PART 4. COMMON COLOUR LIMITS, COMPUTED FROM ALL ISLANDS AND ALL PERIODS
+# ============================================================================
+common_ranges <- setNames(vector("list", length(variables)), variables)
+for (v in variables) {
+  bounds <- numeric(0)
+  for (island_name in settings$islands) for (id in periods) {
+    f <- climate_tif(island_name, v, id)
+    if (!file.exists(f)) stop("Missing climate TIFF: ", f,
+                              "\nSet rebuild_climate_tifs <- TRUE if needed.")
+    r <- terra::rast(f)
+    limits <- as.numeric(terra::global(r, "range", na.rm = TRUE)[1, ])
+    if (length(limits) != 2L || any(!is.finite(limits)))
+      stop("Invalid or all-NA raster: ", f)
+    bounds <- c(bounds, limits)
+  }
+  common_ranges[[v]] <- range(bounds)
+  message(v, " common scale: ",
+          paste(round(common_ranges[[v]], 3), collapse = " to "))
+}
+
+colour_table <- data.frame(
+  species = spp,
+  variable = variables,
+  minimum = vapply(common_ranges, function(z) z[1], numeric(1)),
+  maximum = vapply(common_ranges, function(z) z[2], numeric(1)),
+  row.names = NULL
+)
+write.csv(colour_table, file.path(out_dir, paste0(spp, "_common_colour_ranges.csv")),
+          row.names = FALSE)
+
+# ============================================================================
+# PART 5. PLOTS — ONE LEGEND PER VARIABLE, AT FAR RIGHT OF EACH ROW
+# Six period maps + one legend column. Both LP and TF are ALWAYS redrawn.
+# Legends share the same limits between ALL periods and ALL islands.
+# This section reads existing TIFFs; it does not require Part 3 reconstruction.
+# ============================================================================
+
+# Draw a vertical continuous colour key in its OWN plot column.
+# Values increase upwards. Colour mapping matches terra::plot(col=...,range=...).
+draw_colour_key <- function(limits, cols) {
+  if (length(limits) != 2L || any(!is.finite(limits)))
+    stop("Invalid colour limits")
+  if (limits[1] == limits[2]) {
+    limits <- limits + c(-0.5, 0.5)
+  }
+
+  par(mar = c(2.0, 0.1, 2.7, 2.4))
+  plot.new()
+  plot.window(xlim = c(0, 1), ylim = limits, xaxs = "i", yaxs = "i")
+
+  edges <- seq(limits[1], limits[2], length.out = length(cols) + 1L)
+  rect(xleft = 0.10, ybottom = head(edges, -1),
+       xright = 0.44, ytop = tail(edges, -1),
+       col = cols, border = NA)
+  rect(0.10, limits[1], 0.44, limits[2], border = "grey35")
+  axis(side = 4, at = pretty(limits, n = 5), pos = 0.44,
+       las = 1, cex.axis = 0.75, tck = -0.02, lwd = 0, lwd.ticks = 0.6)
+}
+
+# Use a NEW filename to avoid an old PDF being cached/open in the PDF viewer.
+output_files <- character(0)
+for (island_name in settings$islands) {
+  fig <- file.path(out_dir, paste0(
+    "Supplementary_", spp, "_", island_name,
+    "_paleoclimate_ONE_LEGEND_PER_VARIABLE.pdf"
+  ))
+
+  # Fail explicitly if the PDF cannot be opened (e.g., currently open in Windows).
+  grDevices::pdf(fig, width = 22,
+                 height = max(6, 2.6 * length(variables) + 1.0),
+                 onefile = TRUE)
+
+  # One row per variable; 6 maps + 1 narrow legend column.
+  n_periods <- length(periods)
+  n_vars <- length(variables)
+  panel_ids <- matrix(seq_len(n_vars * (n_periods + 1L)),
+                      nrow = n_vars, byrow = TRUE)
+  layout(panel_ids, widths = c(rep(1, n_periods), 0.42),
+         heights = rep(1, n_vars))
+  par(oma = c(1, 5.2, 3.7, 1))
+
+  for (v in variables) {
+    limits <- common_ranges[[v]]
+    if (v %in% c("bio_01", "bio_02", "bio_03", "bio_04")) {
+      # For temperature indices, high = dark red.
+      cols <- rev(grDevices::hcl.colors(100, "YlOrRd"))
+    } else {
+      # For precipitation, high = dark blue.
+      cols <- rev(grDevices::hcl.colors(100, "Blues"))
+    }
+
+    for (id in periods) {
+      par(mar = c(1.0, 1.0, 2.6, 0.1))
+      r <- terra::rast(climate_tif(island_name, v, id))
+      terra::plot(r,
+                  col = cols, range = limits,
+                  legend = FALSE, axes = FALSE,
+                  main = if (v == variables[1]) labels[[id]] else "",
+                  cex.main = 1.2)
+      if (id == "Present") {
+        mtext(var_labels[[v]], side = 2, line = 1.1,
+              cex = 0.64)
+      }
+    }
+
+    # Exactly ONE legend, after the last (historical) map, for this variable.
+    draw_colour_key(limits, cols)
+  }
+
+  mtext(paste0(settings$name, " — ", island_labels[[island_name]],
+               "\nPresent and reconstructed historical bioclimatic predictors (100-m grid)"),
+        side = 3, outer = TRUE, line = 0.65, font = 2, cex = 1.05)
+  grDevices::dev.off()
+
+  if (!file.exists(fig) || file.info(fig)$size <= 0)
+    stop("PDF could not be saved: ", fig)
+  output_files <- c(output_files, fig)
+  message("FINISHED ", island_name, " PDF: ", fig,
+          " (", round(file.info(fig)$size / 1024), " KB)")
+}
+
+if (length(output_files) != length(settings$islands))
+  stop("Not all island PDFs were generated!")
+message("SUCCESS: ", length(output_files), " figures regenerated: ",
+        paste(basename(output_files), collapse = " | "))
+
+```
+
+
+
+# SDM PAST — Historical species distribution modelling
+This module can be run after present-day models and historical predictor stacks have been generated. Set the species in the setup chunk and choose whether to run a test projection or all periods.
+
+```{r species_configuration_05}
+
+# load required libraries
+library(biomod2)
+library(terra)
+
+# ============================================================
+# 1. SPECIES SELECTION
+# ============================================================
+
+# CHANGE ONLY THIS:
+
+species_settings <- list(
+
+  bpalm = list(
+    name = "Bethencourtia palmensis",
+    islands = c("LP", "TF"),
+    predictors = c(
+      "bio_01", "bio_02", "bio_12", "bio_14", "Slope"
+    )
+  ),
+
+  bherm = list(
+    name = "Bethencourtia hermosae",
+    islands = "LG",
+    predictors = c(
+      "bio_03", "bio_12", "Slope"
+    )
+  ),
+
+  brup = list(
+    name = "Bethencourtia rupicola",
+    islands = "LG",
+    predictors = c(
+      "bio_04", "bio_12", "Slope"
+    )
+  )
+)
+
+settings <- species_settings[[spp]]
+
+if (is.null(settings)) {
+  stop("Species not recognized: ", spp)
+}
+
+# ============================================================
+# 2. TIME PERIODS
+# ============================================================
+
+periods <- c(
+  "Present",
+  "-010",   # 3 ka BP
+  "-060",   # 8 ka BP
+  "-105",   # 12.5 ka BP: Younger Dryas
+  "-129",   # 14.9 ka BP
+  "-200"    # 22 ka BP: LGM
+)
+
+period_labels <- c(
+  "Present" = "Present",
+  "-010" = "3 ka BP",
+  "-060" = "8 ka BP",
+  "-105" = "12.5 ka BP (Younger Dryas)",
+  "-129" = "14.9 ka BP",
+  "-200" = "22 ka BP (LGM)"
+)
+
+# ============================================================
+# 3. EXECUTION SETTINGS
+# ============================================================
+
+# TRUE: project only Present for the first island
+# FALSE: project all islands and all periods
+test_only <- FALSE
+
+# Number of CPUs
+nb_cpu <- 1L
+
+# Skip previously exported, valid TIFFs
+skip_existing <- TRUE
+
+# Reproducibility
+seed <- 42L
+
+cat("\nSpecies:", settings$name)
+cat("\nIslands:", paste(settings$islands, collapse = ", "))
+cat("\nPredictors:", paste(settings$predictors, collapse = ", "))
+cat("\nPeriods:", paste(periods, collapse = ", "))
+cat("\nTest only:", test_only, "\n")
+```
+
+
+## 2. Load and validate inputs
+
+Load the original fitted models, ensemble and island-specific environmental stacks. Check file availability, predictor names, geometry and valid cells. Retain slope as a time-invariant predictor.
+
+
+```{r step_06}
+# ============================================================
+# 2. LOAD MODELS AND HISTORICAL ENVIRONMENTAL STACKS
+# ============================================================
+
+# ------------------------------------------------------------
+# 2A. PATHS
+# ------------------------------------------------------------
+
+work_dir <- normalizePath(Sys.getenv("BETHENCOURTIA_ROOT", unset = "."), winslash = "/", mustWork = TRUE)
+
+model_dir <- file.path(
+  work_dir, "SDM_presente", spp
+)
+
+climate_dir <- file.path(
+  work_dir,
+  "SDM_past",
+  paste0(spp, "_paleoclimate_100m")
+)
+
+result_dir <- file.path(
+  work_dir,
+  "SDM_past",
+  paste0(spp, "_SDM_hindcasts")
+)
+
+dir.create(
+  result_dir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# ------------------------------------------------------------
+# 2B. LOAD FITTED SDM OBJECTS
+# ------------------------------------------------------------
+
+model_file <- file.path(
+  model_dir,
+  "biomod_objects.rds"
+)
+
+if (!file.exists(model_file)) {
+  stop("Missing fitted-model file: ", model_file)
+}
+
+saved <- readRDS(model_file)
+
+required_objects <- c("models", "ensemble_global")
+
+if (!all(required_objects %in% names(saved))) {
+  stop(
+    "Missing model objects: ",
+    paste(
+      setdiff(required_objects, names(saved)),
+      collapse = ", "
+    )
+  )
+}
+
+bm_mod <- saved$models
+bm_global <- saved$ensemble_global
+
+# Optional: loaded for future analyses by CV repetition
+bm_runs <- saved$ensemble_runs
+
+if (!inherits(bm_mod, "BIOMOD.models.out")) {
+  stop("Invalid individual-model object.")
+}
+
+if (!inherits(bm_global, "BIOMOD.ensemble.models.out")) {
+  stop("Invalid global ensemble object.")
+}
+
+individual_models <- biomod2::get_built_models(bm_mod)
+global_models <- biomod2::get_built_models(bm_global)
+
+cat("\nIndividual models:", length(individual_models), "\n")
+print(individual_models)
+
+cat("\nGlobal ensemble models:\n")
+print(global_models)
+
+if (length(global_models) != 1) {
+  stop(
+    "Expected one global ensemble, found ",
+    length(global_models),
+    ". Inspect before projecting."
+  )
+}
+
+if (!grepl("EMwmean", global_models[1])) {
+  stop("Saved global ensemble is not EMwmean.")
+}
+
+# Native biomod2 model files must still be present.
+native_dir <- file.path(model_dir, spp)
+
+if (!dir.exists(native_dir)) {
+  stop("Missing native biomod2 directory: ", native_dir)
+}
+
+# ------------------------------------------------------------
+# 2C. LOCATE ALL ENVIRONMENTAL STACKS
+# ------------------------------------------------------------
+
+input_grid <- expand.grid(
+  island = settings$islands,
+  period = periods,
+  stringsAsFactors = FALSE
+)
+
+input_grid$path <- mapply(
+  function(island, period) {
+
+    file.path(
+      climate_dir,
+      island,
+      paste0(
+        spp, "_predictors_",
+        period, "_100m.tif"
+      )
+    )
+  },
+  input_grid$island,
+  input_grid$period,
+  USE.NAMES = FALSE
+)
+
+missing_files <- input_grid$path[
+  !file.exists(input_grid$path)
+]
+
+if (length(missing_files)) {
+  stop(
+    "Missing predictor stacks:\n",
+    paste(missing_files, collapse = "\n"),
+    "\nReconstruct the missing palaeoclimate stacks first."
+  )
+}
+
+# ------------------------------------------------------------
+# 2D. VALIDATE PREDICTORS
+# ------------------------------------------------------------
+
+validation_results <- vector(
+  "list",
+  nrow(input_grid)
+)
+
+for (i in seq_len(nrow(input_grid))) {
+
+  f <- input_grid$path[i]
+
+  r <- terra::rast(f)
+
+  required <- settings$predictors
+  available <- names(r)
+
+  missing_vars <- setdiff(required, available)
+  extra_vars <- setdiff(available, required)
+
+  if (length(missing_vars) || length(extra_vars)) {
+    stop(
+      "Predictor mismatch in: ", f,
+      "\nMissing: ", paste(missing_vars, collapse = ", "),
+      "\nExtra: ", paste(extra_vars, collapse = ", ")
+    )
+  }
+
+  # Reorder layers to match original model predictors.
+  r <- r[[required]]
+
+  # Check that each predictor contains finite data.
+  ranges <- lapply(
+    seq_len(terra::nlyr(r)),
+    function(j) {
+      as.numeric(
+        terra::global(
+          r[[j]], "range", na.rm = TRUE
+        )[1, ]
+      )
+    }
+  )
+
+  valid <- vapply(
+    ranges,
+    function(x) {
+      length(x) == 2 && all(is.finite(x))
+    },
+    logical(1)
+  )
+
+  if (!all(valid)) {
+    stop(
+      "Empty or invalid predictor(s) in ",
+      f, ": ",
+      paste(names(r)[!valid], collapse = ", ")
+    )
+  }
+
+  validation_results[[i]] <- data.frame(
+    species = spp,
+    island = input_grid$island[i],
+    period = input_grid$period[i],
+    predictors = paste(names(r), collapse = "; "),
+    n_layers = terra::nlyr(r),
+    n_cells = terra::ncell(r),
+    crs = terra::crs(r, proj = TRUE)
+  )
+}
+
+validation_table <- do.call(
+  rbind,
+  validation_results
+)
+
+write.csv(
+  validation_table,
+  file.path(result_dir, "input_validation.csv"),
+  row.names = FALSE
+)
+
+cat(
+  "\nSUCCESS: ",
+  nrow(input_grid),
+  " environmental stacks validated.\n",
+  sep = ""
+)
+
+print(
+  input_grid[, c("island", "period")]
+)
+```
+
+Expect 12 stacks for *B. palmensis* and six for each La Gomera endemic.
+
+## 3. Historical projections
+
+Project the original fitted models and weighted ensemble without refitting; export continuous suitability and environmental extrapolation diagnostics.
+
+```{r step_07}
+# ============================================================
+# 3. HISTORICAL SPECIES DISTRIBUTION MODELLING
+# ============================================================
+
+# ------------------------------------------------------------
+# 3A. SELECT PROJECTIONS
+# ------------------------------------------------------------
+
+if (test_only) {
+
+  # Use first island and Present as an initial test.
+  runs_to_do <- input_grid[
+    input_grid$island == settings$islands[1] &
+      input_grid$period == "Present",
+    ,
+    drop = FALSE
+  ]
+
+  message(
+    "TEST MODE: ",
+    runs_to_do$island,
+    " / ",
+    runs_to_do$period
+  )
+
+} else {
+
+  runs_to_do <- input_grid
+
+  message(
+    "FULL MODE: ",
+    nrow(runs_to_do),
+    " projections."
+  )
+}
+
+if (!nrow(runs_to_do)) {
+  stop("No projections selected.")
+}
+
+# ------------------------------------------------------------
+# 3B. DEFINE PROJECTION FUNCTION
+# ------------------------------------------------------------
+
+run_hindcast <- function(island, period, env_path) {
+
+  # Safe identifier for biomod2 folders.
+  period_id <- if (period == "Present") {
+    "Present"
+  } else {
+    paste0("m", sub("^-", "", period))
+  }
+
+  projection_name <- paste0(
+    "Paleo_",
+    island, "_",
+    period_id
+  )
+
+  output_file <- file.path(
+    result_dir,
+    paste0(
+      spp, "_",
+      island, "_",
+      period_id,
+      "_ensemble_global_0_1.tif"
+    )
+  )
+
+  # ----------------------------------------------------------
+  # SKIP EXISTING VALID OUTPUT
+  # ----------------------------------------------------------
+
+  if (skip_existing && file.exists(output_file)) {
+
+    existing <- try(
+      terra::rast(output_file),
+      silent = TRUE
+    )
+
+    if (!inherits(existing, "try-error") &&
+        terra::nlyr(existing) == 1) {
+
+      existing_range <- as.numeric(
+        terra::global(
+          existing, "range", na.rm = TRUE
+        )[1, ]
+      )
+
+      if (all(is.finite(existing_range)) &&
+          existing_range[1] >= 0 &&
+          existing_range[2] <= 1) {
+
+        message(
+          "ALREADY EXISTS — SKIPPING: ",
+          basename(output_file)
+        )
+
+        return(output_file)
+      }
+    }
+  }
+
+  message("\n====================================")
+  message("Species: ", spp)
+  message("Island: ", island)
+  message("Period: ", period)
+  message("====================================")
+
+  # ----------------------------------------------------------
+  # LOAD ENVIRONMENTAL PREDICTORS
+  # ----------------------------------------------------------
+
+  env <- terra::rast(env_path)
+
+  if (!setequal(
+    names(env),
+    settings$predictors
+  )) {
+    stop(
+      "Predictors do not match calibrated models: ",
+      env_path
+    )
+  }
+
+  env <- env[[settings$predictors]]
+
+  # ----------------------------------------------------------
+  # PROJECT INDIVIDUAL MODELS
+  # ----------------------------------------------------------
+
+  individual_projection <- biomod2::BIOMOD_Projection(
+    bm.mod = bm_mod,
+    proj.name = projection_name,
+    new.env = env,
+    models.chosen = "all",
+    build.clamping.mask = TRUE,
+    nb.cpu = nb_cpu,
+    seed.val = seed,
+    on_0_1000 = TRUE,
+    overwrite = TRUE
+  )
+
+  # ----------------------------------------------------------
+  # PROJECT GLOBAL ENSEMBLE
+  # ----------------------------------------------------------
+
+  global_projection <- biomod2::BIOMOD_EnsembleForecasting(
+    bm.em = bm_global,
+    bm.proj = individual_projection,
+    models.chosen = "all",
+    nb.cpu = nb_cpu,
+    on_0_1000 = TRUE,
+    overwrite = TRUE
+  )
+
+  # ----------------------------------------------------------
+  # EXTRACT PREDICTED SUITABILITY
+  # ----------------------------------------------------------
+
+  pred <- biomod2::get_predictions(
+    global_projection
+  )
+
+  if (!inherits(pred, "SpatRaster")) {
+    stop(
+      "Expected SpatRaster output for ",
+      projection_name
+    )
+  }
+
+  if (terra::nlyr(pred) != 1) {
+    stop(
+      "Expected one global ensemble layer, found ",
+      terra::nlyr(pred),
+      ". Layers: ",
+      paste(names(pred), collapse = ", ")
+    )
+  }
+
+  # ----------------------------------------------------------
+  # NORMALIZE TO 0-1
+  # ----------------------------------------------------------
+
+  pred_range <- as.numeric(
+    terra::global(
+      pred, "range", na.rm = TRUE
+    )[1, ]
+  )
+
+  if (!all(is.finite(pred_range))) {
+    stop(
+      "Invalid prediction values: ",
+      projection_name
+    )
+  }
+
+  if (pred_range[1] < 0 ||
+      pred_range[2] > 1000) {
+    stop(
+      "Unexpected prediction range: ",
+      paste(pred_range, collapse = " - ")
+    )
+  }
+
+  # biomod2 may save predictions on a 0-1000 scale.
+  # We requested that scale in both projection calls.
+  pred <- pred / 1000
+
+  normalized_range <- as.numeric(
+    terra::global(
+      pred, "range", na.rm = TRUE
+    )[1, ]
+  )
+
+  if (normalized_range[1] < 0 ||
+      normalized_range[2] > 1) {
+    stop("Normalized suitability outside 0-1.")
+  }
+
+  names(pred) <- "suitability"
+
+  # ----------------------------------------------------------
+  # SAVE OUTPUT
+  # ----------------------------------------------------------
+
+  terra::writeRaster(
+    pred,
+    output_file,
+    overwrite = TRUE,
+    gdal = "COMPRESS=LZW"
+  )
+
+  message(
+    "SAVED: ",
+    output_file
+  )
+
+  output_file
+}
+
+# ------------------------------------------------------------
+# 3C. EXECUTE PROJECTIONS
+# ------------------------------------------------------------
+
+# biomod2 uses paths relative to the original
+# model calibration directory.
+
+previous_wd <- getwd()
+
+output_files <- rep(
+  NA_character_,
+  nrow(runs_to_do)
+)
+
+setwd(model_dir)
+
+tryCatch({
+
+  for (i in seq_len(nrow(runs_to_do))) {
+
+    output_files[i] <- run_hindcast(
+      island = runs_to_do$island[i],
+      period = runs_to_do$period[i],
+      env_path = runs_to_do$path[i]
+    )
+
+  }
+
+}, finally = {
+  setwd(previous_wd)
+})
+
+# ------------------------------------------------------------
+# 3D. SAVE PROJECTION MANIFEST
+# ------------------------------------------------------------
+
+manifest <- data.frame(
+  species = spp,
+  island = runs_to_do$island,
+  period = runs_to_do$period,
+  environmental_stack = runs_to_do$path,
+  ensemble_tif = output_files
+)
+
+write.csv(
+  manifest,
+  file.path(
+    result_dir,
+    paste0(spp, "_hindcast_manifest.csv")
+  ),
+  row.names = FALSE
+)
+
+print(manifest)
+
+message("\nSDM PROJECTIONS COMPLETED.")
+```
+
+Predictions stored on the 0–1000 scale are divided by 1000 for continuous suitability on the 0–1 scale.
+
+
+# Compare projections and quantify habitat persistence
+
+Produce six-period suitability figures using a common scale, compare the reprojected present against the original present ensemble, and export absolute-difference statistics. Habitat persistence outputs include minimum suitability, the number of suitable periods, and a binary map of cells suitable in all six periods (threshold 0.5). Outputs are written to `SDM_past/Figures_comparison_persistence/`.
+
+
+```{r step_08}
+# ============================================================
+# SDM PAST — LOAD HINDCASTS, MAKE FIGURES, COMPARE PRESENT,
+#            AND CALCULATE HABITAT PERSISTENCE
+# ============================================================
+
+library(terra)
+
+# ============================================================
+# 1. SETTINGS
+# ============================================================
+
+# CHANGE ONLY THIS IF YOU WANT TO RUN A SINGLE SPECIES
+# Options: "bpalm", "bherm", "brup"
+target_species <- c("brup")  
+#target_species <- c("bpalm", "bherm", "brup")
+
+# Habitat suitability threshold for persistence
+# Change if you want, e.g. 0.4, 0.5, 0.6
+suitability_threshold <- 0.5
+
+# Save outputs here
+work_dir <- normalizePath(Sys.getenv("BETHENCOURTIA_ROOT", unset = "."), winslash = "/", mustWork = TRUE)
+
+output_root <- file.path(
+  work_dir,
+  "SDM_past",
+  "Figures_comparison_persistence"
+)
+
+dir.create(output_root, recursive = TRUE, showWarnings = FALSE)
+
+# ============================================================
+# 2. SPECIES CONFIGURATION
+# ============================================================
+
+species_settings <- list(
+
+  bpalm = list(
+    name = "Bethencourtia palmensis",
+    islands = c("LP", "TF")
+  ),
+
+  bherm = list(
+    name = "Bethencourtia hermosae",
+    islands = c("LG")
+  ),
+
+  brup = list(
+    name = "Bethencourtia rupicola",
+    islands = c("LG")
+  )
+)
+
+period_order <- c(
+  "Present",
+  "m010",
+  "m060",
+  "m105",
+  "m129",
+  "m200"
+)
+
+period_labels <- c(
+  Present = "Present",
+  m010 = "3 ka BP",
+  m060 = "8 ka BP",
+  m105 = "12.5 ka BP\n(Younger Dryas)",
+  m129 = "14.9 ka BP",
+  m200 = "22 ka BP\n(LGM)"
+)
+
+island_labels <- c(
+  LP = "La Palma",
+  TF = "Tenerife",
+  LG = "La Gomera"
+)
+
+# Shared palette for suitability: low = pale, high = dark green
+suit_cols <- colorRampPalette(c(
+  "#F2EFE6",
+  "#DCE6C8",
+  "#A8C98A",
+  "#65A85B",
+  "#257A42",
+  "#14532D"
+))(100)
+
+# Palette for persistence count
+count_cols <- c(
+  "0" = "#D9D9D9",  # gris: nunca suitable
+  "1" = "#F3E8C8",  # beige / carne
+  "2" = "#DCE8B5",
+  "3" = "#B8D892",
+  "4" = "#86BE6B",
+  "5" = "#4E9A4F",
+  "6" = "#14532D"   # verde oscuro: suitable en todos los periodos
+)
+
+# ============================================================
+# 3. HELPER FUNCTIONS
+# ============================================================
+
+get_hindcast_dir <- function(spp) {
+  file.path(work_dir, "SDM_past", paste0(spp, "_SDM_hindcasts"))
+}
+
+get_present_proj_dir <- function(spp) {
+  file.path(work_dir, "SDM_presente", spp, spp, "proj_Current")
+}
+
+get_original_present_file <- function(spp) {
+  file.path(
+    get_present_proj_dir(spp),
+    paste0("proj_Current_", spp, "_ensemble.tif")
+  )
+}
+
+get_hindcast_file <- function(spp, island, period_code) {
+  file.path(
+    get_hindcast_dir(spp),
+    paste0(spp, "_", island, "_", period_code, "_ensemble_global_0_1.tif")
+  )
+}
+
+load_original_present <- function(spp) {
+
+  f <- get_original_present_file(spp)
+
+  if (!file.exists(f)) {
+    stop("Original present ensemble TIFF not found: ", f)
+  }
+
+  r <- terra::rast(f)
+
+  # If several layers exist, keep EMwmean
+  if (terra::nlyr(r) > 1) {
+    idx <- grep("EMwmean", names(r), ignore.case = TRUE)
+    if (length(idx) != 1) {
+      stop("Cannot identify a unique EMwmean layer in: ", f)
+    }
+    r <- r[[idx]]
+  }
+
+  # Convert 0-1000 to 0-1 if needed
+  mx <- terra::global(r, "max", na.rm = TRUE)[1, 1]
+  if (is.finite(mx) && mx > 1 && mx <= 1000) {
+    r <- r / 1000
+  }
+
+  names(r) <- "suitability"
+  r
+}
+
+load_hindcast_stack <- function(spp, island) {
+
+  files <- vapply(
+    period_order,
+    function(p) get_hindcast_file(spp, island, p),
+    character(1)
+  )
+
+  missing <- files[!file.exists(files)]
+
+  if (length(missing)) {
+    stop(
+      "Missing hindcast files for ", spp, " / ", island, ":\n",
+      paste(missing, collapse = "\n")
+    )
+  }
+
+  rasters <- lapply(files, function(f) {
+    r <- terra::rast(f)
+
+    if (terra::nlyr(r) != 1) {
+      stop("Expected one raster layer in: ", f)
+    }
+
+    r
+  })
+
+  # Combine all periods into ONE SpatRaster.
+  stack <- Reduce(
+    function(a, b) c(a, b),
+    rasters
+  )
+
+  names(stack) <- period_order
+
+  # Verify successful combination
+  if (!inherits(stack, "SpatRaster")) {
+    stop("Failed to create SpatRaster.")
+  }
+
+  if (terra::nlyr(stack) != length(period_order)) {
+    stop("Incorrect number of raster layers.")
+  }
+
+  message(
+    "Loaded ", spp, " / ", island,
+    ": ", terra::nlyr(stack), " periods."
+  )
+
+  return(stack)
+}
+
+add_shared_legend <- function(zlim = c(0, 1), cols = suit_cols,
+                              title = "") {
+
+  usr <- par("usr")
+  xleft   <- usr[2] + 0.02 * (usr[2] - usr[1])
+  xright  <- usr[2] + 0.08 * (usr[2] - usr[1])
+  ybottom <- usr[3]
+  ytop    <- usr[4]
+
+  n <- length(cols)
+  ys <- seq(ybottom, ytop, length.out = n + 1)
+
+  for (i in seq_len(n)) {
+    rect(
+      xleft, ys[i],
+      xright, ys[i + 1],
+      col = cols[i],
+      border = NA,
+      xpd = NA
+    )
+  }
+
+  rect(
+    xleft, ybottom, xright, ytop,
+    border = "black",
+    xpd = NA
+  )
+
+  ticks <- seq(zlim[1], zlim[2], length.out = 5)
+  tick_y <- seq(ybottom, ytop, length.out = 5)
+
+  axis(
+    side = 4,
+    at = tick_y,
+    labels = round(ticks, 2),
+    las = 1,
+    tick = TRUE,
+    line = -0.2,
+    cex.axis = 0.8
+  )
+
+  if (nzchar(title)) {
+    mtext(
+      title,
+      side = 4,
+      line = 2.2,
+      cex = 0.9
+    )
+  }
+}
+
+# ============================================================
+# 4. RUN FOR EACH SPECIES
+# ============================================================
+
+all_comparison_tables <- list()
+all_persistence_tables <- list()
+
+for (spp in target_species) {
+
+  if (!spp %in% names(species_settings)) {
+    warning("Skipping unrecognized species: ", spp)
+    next
+  }
+
+  settings <- species_settings[[spp]]
+  cat("\n========================================\n")
+  cat("SPECIES:", settings$name, "\n")
+  cat("========================================\n")
+
+  hindcast_dir <- get_hindcast_dir(spp)
+  if (!dir.exists(hindcast_dir)) {
+    warning("Hindcast directory not found for ", spp, ": ", hindcast_dir)
+    next
+  }
+
+  species_out <- file.path(output_root, spp)
+  dir.create(species_out, recursive = TRUE, showWarnings = FALSE)
+
+  # Load original present once
+  original_present_full <- try(load_original_present(spp), silent = TRUE)
+  if (inherits(original_present_full, "try-error")) {
+    warning("Could not load original present for ", spp)
+    next
+  }
+
+  comparison_rows <- list()
+  persistence_rows <- list()
+
+  # ----------------------------------------------------------
+  # 4A. PROCESS EACH ISLAND
+  # ----------------------------------------------------------
+
+  for (island in settings$islands) {
+
+    cat("\nIsland:", island, "\n")
+
+    # Load all hindcast maps for that island
+    stack <- load_hindcast_stack(spp, island)
+
+# ============================================================
+# 4A.1 SUPPLEMENTARY FIGURE: HABITAT SUITABILITY
+# ============================================================
+
+fig_file <- file.path(
+  species_out,
+  paste0(
+    "Supplementary_", spp, "_", island,
+    "_habitat_suitability.pdf"
+  )
+)
+
+pdf(fig_file, width = 21, height = 5.5)
+
+old_par <- par(no.readonly = TRUE)
+
+# Six map panels + one dedicated legend panel
+layout(
+  matrix(1:7, nrow = 1),
+  widths = c(rep(1, 6), 0.55)
+)
+
+par(mar = c(1, 1, 3.5, 0.5))
+
+for (i in seq_along(period_order)) {
+
+  terra::plot(
+    stack[[i]],
+    col = suit_cols,
+    range = c(0, 1),
+    axes = FALSE,
+    legend = FALSE,
+    main = period_labels[[period_order[i]]],
+    cex.main = 1.1
+  )
+}
+
+# Dedicated shared colour legend
+par(mar = c(1, 0.5, 3.5, 2))
+
+plot.new()
+plot.window(xlim = c(0, 1), ylim = c(0, 1))
+
+legend_values <- seq(0, 1, length.out = length(suit_cols) + 1)
+
+for (k in seq_along(suit_cols)) {
+  rect(
+    xleft = 0.20,
+    ybottom = legend_values[k],
+    xright = 0.45,
+    ytop = legend_values[k + 1],
+    col = suit_cols[k],
+    border = NA
+  )
+}
+
+rect(0.20, 0, 0.45, 1, border = "black")
+
+axis(
+  side = 4,
+  at = seq(0, 1, 0.2),
+  labels = seq(0, 1, 0.2),
+  las = 1,
+  pos = 0.45,
+  cex.axis = 0.8
+)
+
+title(main = "Suitability", cex.main = 1)
+
+par(old_par)
+layout(1)
+dev.off()
+
+message("Saved suitability figure: ", fig_file)
+
+    # ========================================================
+    # 4A.2 COMPARE NEW PRESENT VS ORIGINAL PRESENT
+    # ========================================================
+
+    new_present <- stack[["Present"]]
+    original_present <- original_present_full
+
+    # Align original to hindcast grid if needed
+    if (!terra::compareGeom(original_present, new_present,
+                            stopOnError = FALSE)) {
+      original_present <- terra::project(
+        original_present,
+        new_present,
+        method = "bilinear"
+      )
+    }
+
+    # Mask original to the hindcast island domain
+    original_present <- terra::ifel(!is.na(new_present), original_present, NA)
+
+    difference <- abs(original_present - new_present)
+
+    mean_difference <- terra::global(
+      difference, "mean", na.rm = TRUE
+    )[1, 1]
+
+    max_difference <- terra::global(
+      difference, "max", na.rm = TRUE
+    )[1, 1]
+
+    comparison_rows[[island]] <- data.frame(
+      species = spp,
+      species_name = settings$name,
+      island = island,
+      mean_absolute_difference = mean_difference,
+      maximum_absolute_difference = max_difference
+    )
+
+    terra::writeRaster(
+      difference,
+      file.path(
+        species_out,
+        paste0(
+          spp, "_", island,
+          "_Present_difference.tif"
+        )
+      ),
+      overwrite = TRUE,
+      gdal = "COMPRESS=LZW"
+    )
+
+    # Figure: original, new, difference
+    pdf(
+      file.path(
+        species_out,
+        paste0(
+          spp, "_", island,
+          "_Present_comparison.pdf"
+        )
+      ),
+      width = 15,
+      height = 5.5
+    )
+
+    old_par <- par(no.readonly = TRUE)
+
+    par(
+      mfrow = c(1, 3),
+      mar = c(1.5, 1.5, 3, 2.5),
+      oma = c(0.5, 0.5, 2.5, 0.5)
+    )
+
+    terra::plot(
+      original_present,
+      col = suit_cols,
+      range = c(0, 1),
+      axes = FALSE,
+      legend = TRUE,
+      main = "Original present SDM",
+      cex.main = 0.95
+    )
+
+    terra::plot(
+      new_present,
+      col = suit_cols,
+      range = c(0, 1),
+      axes = FALSE,
+      legend = TRUE,
+      main = "Reprojected present SDM",
+      cex.main = 0.95
+    )
+
+    terra::plot(
+      difference,
+      col = hcl.colors(100, "Reds", rev = TRUE),
+      range = c(0, max(0.1, max_difference, na.rm = TRUE)),
+      axes = FALSE,
+      legend = TRUE,
+      main = "Absolute difference",
+      cex.main = 0.95
+    )
+
+    mtext(
+      paste0(
+        settings$name, " — ",
+        island_labels[[island]],
+        "\nPresent projection comparison"
+      ),
+      side = 3,
+      outer = TRUE,
+      line = 1,
+      font = 2,
+      cex = 1.1
+    )
+
+    par(old_par)
+    dev.off()
+
+    cat(
+      "Comparison done for", spp, island,
+      "| mean diff =", round(mean_difference, 6),
+      "| max diff =", round(max_difference, 6), "\n"
+    )
+
+    # ========================================================
+    # 4A.3 HABITAT PERSISTENCE
+    # ========================================================
+
+    # Continuous persistence:
+    # minimum suitability across all periods
+# Minimum suitability across ALL six periods
+# Cells missing any period remain NA.
+persistence_continuous <- terra::app(
+  stack,
+  fun = min,
+  na.rm = FALSE
+)
+
+names(persistence_continuous) <- "min_suitability"
+
+# Suitable in each period (1 = yes, 0 = no)
+suitable_binary <- stack >= suitability_threshold
+
+# Number of suitable periods (0 to 6)
+# Missing periods remain NA.
+n_suitable_periods <- terra::app(
+  suitable_binary,
+  fun = sum,
+  na.rm = FALSE
+)
+
+names(n_suitable_periods) <- "n_suitable_periods"
+
+# Suitable in ALL six periods
+persistence_binary <- n_suitable_periods == terra::nlyr(stack)
+
+names(persistence_binary) <- "persistent_habitat"
+
+# Valid cells must have observations in all periods
+valid_all_periods <- terra::app(
+  !is.na(stack),
+  fun = sum
+) == terra::nlyr(stack)
+
+total_valid_cells <- terra::global(
+  valid_all_periods,
+  "sum",
+  na.rm = TRUE
+)[1, 1]
+
+
+    # Percentage of valid cells persistent
+    total_valid_cells <- global(
+      !is.na(stack[[1]]),
+      "sum",
+      na.rm = TRUE
+    )[1, 1]
+
+    persistent_cells <- global(
+      persistence_binary,
+      "sum",
+      na.rm = TRUE
+    )[1, 1]
+
+    percent_persistent <- 100 * persistent_cells / total_valid_cells
+
+    persistence_rows[[island]] <- data.frame(
+      species = spp,
+      species_name = settings$name,
+      island = island,
+      threshold = suitability_threshold,
+      n_periods = terra::nlyr(stack),
+      total_valid_cells = total_valid_cells,
+      persistent_cells = persistent_cells,
+      percent_persistent = percent_persistent
+    )
+
+    # Save rasters
+    terra::writeRaster(
+      persistence_continuous,
+      file.path(
+        species_out,
+        paste0(
+          spp, "_", island,
+          "_persistence_continuous_minSuitability.tif"
+        )
+      ),
+      overwrite = TRUE,
+      gdal = "COMPRESS=LZW"
+    )
+
+    terra::writeRaster(
+      n_suitable_periods,
+      file.path(
+        species_out,
+        paste0(
+          spp, "_", island,
+          "_nSuitablePeriods_threshold_",
+          gsub("\\.", "", as.character(suitability_threshold)),
+          ".tif"
+        )
+      ),
+      overwrite = TRUE,
+      gdal = "COMPRESS=LZW"
+    )
+
+    terra::writeRaster(
+      persistence_binary,
+      file.path(
+        species_out,
+        paste0(
+          spp, "_", island,
+          "_persistentHabitat_threshold_",
+          gsub("\\.", "", as.character(suitability_threshold)),
+          ".tif"
+        )
+      ),
+      overwrite = TRUE,
+      gdal = "COMPRESS=LZW"
+    )
+
+# Final persistence figure
+
+# ============================================================
+# FINAL FIGURE: HABITAT PERSISTENCE
+# Three maps, each with its own legend panel
+# ============================================================
+
+fig_persistence <- file.path(
+  species_out,
+  paste0(spp, "_", island, "_Habitat_persistence.pdf")
+)
+
+grDevices::pdf(
+  fig_persistence,
+  width = 21,
+  height = 10
+)
+
+# Reserve separate panels for maps and legends:
+# Map 1 | Legend 1 | Map 2 | Legend 2 | Map 3 | Legend 3
+
+layout(
+  matrix(1:6, nrow = 1),
+  widths = c(3.5, 0.8, 3.5, 0.9, 3.5, 1.2)
+)
+
+par(
+  mar = c(1, 0.5, 4, 0.5),
+  oma = c(0, 0, 3, 0)
+)
+
+# ------------------------------------------------------------
+# MAP 1: MINIMUM SUITABILITY
+# ------------------------------------------------------------
+
+terra::plot(
+  persistence_continuous,
+  col = suit_cols,
+  range = c(0, 1),
+  axes = FALSE,
+  legend = FALSE,
+  main = "Minimum suitability\nacross all periods",
+  cex.main = 1.05
+)
+
+# LEGEND 1: CONTINUOUS SUITABILITY (0-1)
+
+par(mar = c(1, 0, 4, 0))
+
+plot.new()
+plot.window(xlim = c(0, 1), ylim = c(0, 1))
+
+n <- length(suit_cols)
+y_breaks <- seq(0.12, 0.88, length.out = n + 1)
+
+for (i in seq_len(n)) {
+  rect(
+    0.12, y_breaks[i],
+    0.40, y_breaks[i + 1],
+    col = suit_cols[i],
+    border = NA
+  )
+}
+
+rect(0.12, 0.12, 0.40, 0.88, border = "black")
+
+for (v in seq(0, 1, by = 0.2)) {
+  text(
+    0.50,
+    0.12 + v * 0.76,
+    labels = sprintf("%.1f", v),
+    adj = 0,
+    cex = 0.85
+  )
+}
+
+# ------------------------------------------------------------
+# MAP 2: NUMBER OF SUITABLE PERIODS
+# ------------------------------------------------------------
+
+par(mar = c(1, 0.5, 4, 0.5))
+
+terra::plot(
+  n_suitable_periods,
+  col = unname(count_cols),
+  breaks = seq(-0.5, 6.5, by = 1),
+  type = "continuous",
+  axes = FALSE,
+  legend = FALSE,
+  main = paste0(
+    "Number of suitable periods\n(threshold = ",
+    suitability_threshold, ")"
+  ),
+  cex.main = 1.05
+)
+
+# LEGEND 2: NUMBER OF PERIODS (0-6)
+
+par(mar = c(1, 0, 4, 0))
+
+plot.new()
+plot.window(xlim = c(0, 1), ylim = c(0, 1))
+
+legend_y <- seq(0.82, 0.22, length.out = 7)
+
+for (i in seq_along(legend_y)) {
+
+  rect(
+    0.08, legend_y[i] - 0.035,
+    0.38, legend_y[i] + 0.035,
+    col = unname(count_cols[i]),
+    border = "black"
+  )
+
+  text(
+    0.50, legend_y[i],
+    labels = i - 1,
+    adj = 0,
+    cex = 0.9
+  )
+}
+
+# ------------------------------------------------------------
+# MAP 3: PERSISTENT HABITAT
+# ------------------------------------------------------------
+
+par(mar = c(1, 0.5, 4, 0.5))
+
+terra::plot(
+  persistence_binary,
+  col = c("#D9D9D9", "#14532D"),
+  breaks = c(-0.5, 0.5, 1.5),
+  type = "continuous",
+  axes = FALSE,
+  legend = FALSE,
+  main = "Persistent habitat\n(all periods suitable)",
+  cex.main = 1.05
+)
+
+# LEGEND 3: PERSISTENT / NOT PERSISTENT
+
+par(mar = c(1, 0, 4, 0))
+
+plot.new()
+plot.window(xlim = c(0, 1), ylim = c(0, 1))
+
+rect(
+  0.05, 0.73, 0.28, 0.79,
+  col = "#D9D9D9",
+  border = "black"
+)
+
+text(
+  0.35, 0.76,
+  "Not persistent",
+  adj = 0,
+  cex = 0.82
+)
+
+rect(
+  0.05, 0.61, 0.28, 0.67,
+  col = "#14532D",
+  border = "black"
+)
+
+text(
+  0.35, 0.64,
+  "Persistent",
+  adj = 0,
+  cex = 0.82
+)
+
+# ------------------------------------------------------------
+# GENERAL TITLE
+# ------------------------------------------------------------
+
+mtext(
+  paste0(
+    settings$name, " — ",
+    island_labels[[island]],
+    "\nHabitat persistence"
+  ),
+  side = 3,
+  outer = TRUE,
+  line = 0.8,
+  font = 2,
+  cex = 1.2
+)
+
+dev.off()
+
+message("Saved corrected figure: ", fig_persistence)
+
+
+    cat(
+      "Persistence done for", spp, island,
+      "| persistent cells =", persistent_cells,
+      "| percent =", round(percent_persistent, 2), "%\n"
+    )
+  }
+
+  # ----------------------------------------------------------
+  # 4B. SAVE TABLES FOR THIS SPECIES
+  # ----------------------------------------------------------
+
+  if (length(comparison_rows)) {
+    comparison_table <- do.call(rbind, comparison_rows)
+    write.csv(
+      comparison_table,
+      file.path(
+        species_out,
+        paste0(spp, "_present_comparison_summary.csv")
+      ),
+      row.names = FALSE
+    )
+    all_comparison_tables[[spp]] <- comparison_table
+  }
+
+  if (length(persistence_rows)) {
+    persistence_table <- do.call(rbind, persistence_rows)
+    write.csv(
+      persistence_table,
+      file.path(
+        species_out,
+        paste0(spp, "_habitat_persistence_summary.csv")
+      ),
+      row.names = FALSE
+    )
+    all_persistence_tables[[spp]] <- persistence_table
+  }
+}
+
+# ============================================================
+# 5. SAVE GLOBAL SUMMARIES
+# ============================================================
+
+if (length(all_comparison_tables)) {
+  comparison_all <- do.call(rbind, all_comparison_tables)
+  write.csv(
+    comparison_all,
+    file.path(output_root, "ALL_species_present_comparison_summary.csv"),
+    row.names = FALSE
+  )
+  print(comparison_all)
+}
+
+if (length(all_persistence_tables)) {
+  persistence_all <- do.call(rbind, all_persistence_tables)
+  write.csv(
+    persistence_all,
+    file.path(output_root, "ALL_species_habitat_persistence_summary.csv"),
+    row.names = FALSE
+  )
+  print(persistence_all)
+}
+
+cat("\nDONE: figures, present comparisons, and habitat persistence generated.\n")
+```
+
+
+
+Present-day reprojection is a quality-control check on model reuse and predictor preparation. Minimum suitability identifies cells with consistently high predicted suitability across the modelled periods.
+
+
+
+# BETHENCOURTIA | INDEPENDENT TEMPORAL SDM ANALYSIS
+
+## Suitability
+1. Load historical ensemble suitability maps
+2. Identify combinations of suitable periods
+3. Calculate suitable area through time
+4. Calculate mean elevation of suitable habitat
+5. Generate temporal figures (oldest -> present)
+No biomod2 recalibration required.
+============================================================
+
+
+```{r individual_independent_trajectories_09}
+library(terra)
+library(ggplot2)
+
+# ============================================================
+# 1. USER SETTINGS
+# ============================================================
+
+target_species <- c("brup")
+# Later: c("bpalm", "bherm", "brup")
+
+suitability_threshold <- 0.5
+elevation_band_m <- 100  # Elevation-bin width (m); try 200 for a coarser view
+
+work_dir <- normalizePath(Sys.getenv("BETHENCOURTIA_ROOT", unset = "."), winslash = "/", mustWork = TRUE)
+
+out_root <- file.path(
+  work_dir,
+  "SDM_past",
+  "Temporal_trajectories_and_period_combinations"
+)
+
+dir.create(out_root, recursive = TRUE, showWarnings = FALSE)
+
+species_info <- list(
+  bpalm = list(
+    name = "Bethencourtia palmensis",
+    islands = c("LP", "TF")
+  ),
+  bherm = list(
+    name = "Bethencourtia hermosae",
+    islands = "LG"
+  ),
+  brup = list(
+    name = "Bethencourtia rupicola",
+    islands = "LG"
+  )
+)
+
+# OLDEST TO NEWEST
+period_codes <- c(
+  "m200", "m129", "m105",
+  "m060", "m010", "Present"
+)
+
+period_label_short <- c(
+  "22 ka BP",
+  "14.9 ka BP",
+  "12.5 ka BP",
+  "8 ka BP",
+  "3 ka BP",
+  "Present"
+)
+
+n_periods <- length(period_codes)
+
+island_names <- c(
+  LP = "La Palma",
+  TF = "Tenerife",
+  LG = "La Gomera"
+)
+
+species_colors <- c(
+  bpalm = "#1F4E79",
+  bherm = "#FF0000",
+  brup = "#375623"
+)
+
+# Digital elevation model inputs
+dem_files <- c(
+  LP = file.path(
+    work_dir,
+    "data/environment/",
+    "DEM/LaPalma-2m/LaPalma-2m-Merged.tif"
+  ),
+  TF = file.path(
+    work_dir,
+    "data/environment/",
+    "DEM/Tenerife-5m/Tenerife-5m-Merged.tif"
+  ),
+  LG = file.path(work_dir, "data/environment/DEM/LaGomera-2m/DEM_LGO-2m.tif")
+)
+
+# ============================================================
+# 2. HELPER FUNCTIONS
+# ============================================================
+
+# ------------------------------------------------------------
+# 2A. HINDCAST FILE PATHS
+# ------------------------------------------------------------
+
+hindcast_path <- function(spp, island, period) {
+
+  file.path(
+    work_dir,
+    "SDM_past",
+    paste0(spp, "_SDM_hindcasts"),
+    paste0(
+      spp, "_", island, "_", period,
+      "_ensemble_global_0_1.tif"
+    )
+  )
+}
+
+# ------------------------------------------------------------
+# 2B. LOAD THE SIX SUITABILITY RASTERS
+# ------------------------------------------------------------
+
+load_stack <- function(spp, island) {
+
+  files <- vapply(
+    period_codes,
+    function(p) hindcast_path(spp, island, p),
+    character(1)
+  )
+
+  missing <- files[!file.exists(files)]
+
+  if (length(missing)) {
+    stop(
+      "Missing hindcast files:\n",
+      paste(missing, collapse = "\n")
+    )
+  }
+
+  rr <- lapply(files, terra::rast)
+
+  # Each historical ensemble must contain one layer
+  layer_counts <- vapply(
+    rr,
+    function(r) as.integer(terra::nlyr(r)),
+    integer(1)
+  )
+
+  if (any(layer_counts != 1L)) {
+    stop("Each hindcast TIFF must contain exactly one layer.")
+  }
+
+  # Check geometry before combining
+  ref <- rr[[1]]
+
+  for (i in seq_along(rr)) {
+
+    if (!terra::compareGeom(
+      ref, rr[[i]],
+      stopOnError = FALSE
+    )) {
+      stop(
+        "Raster geometry mismatch: ",
+        basename(files[i])
+      )
+    }
+  }
+
+  # Combine the six rasters
+  s <- Reduce(
+    function(a, b) c(a, b),
+    rr
+  )
+
+  names(s) <- period_codes
+
+  if (!inherits(s, "SpatRaster")) {
+    stop("Failed to create a SpatRaster.")
+  }
+
+  if (terra::nlyr(s) != n_periods) {
+    stop("Incorrect number of periods.")
+  }
+
+  if (terra::is.lonlat(s)) {
+    stop("A projected metric CRS is required.")
+  }
+
+  # Check suitability values
+  rminmax <- terra::global(
+    s, "range", na.rm = TRUE
+  )
+
+  values_range <- as.numeric(
+    as.matrix(rminmax)
+  )
+
+  if (
+    any(!is.finite(values_range)) ||
+    min(values_range) < -1e-7 ||
+    max(values_range) > 1 + 1e-7
+  ) {
+    stop(
+      "Suitability outside [0,1] for ",
+      spp, " / ", island
+    )
+  }
+
+  message(
+    "Successfully loaded ", spp, " / ", island,
+    ": ", terra::nlyr(s), " periods."
+  )
+
+  # CRITICAL FIX: return the actual SpatRaster
+  return(s)
+}
+
+# ------------------------------------------------------------
+# 2C. PERIOD COMBINATION MAP
+# ------------------------------------------------------------
+
+make_combination <- function(s) {
+
+  if (!inherits(s, "SpatRaster")) {
+    stop("make_combination requires a SpatRaster.")
+  }
+
+  if (terra::nlyr(s) != n_periods) {
+    stop("Incorrect number of layers in make_combination.")
+  }
+
+  # 1 = suitable, 0 = unsuitable, NA = missing
+  yes <- s >= suitability_threshold
+
+  # Unique binary code for each period combination:
+  # m200 = 1, m129 = 2, m105 = 4,
+  # m060 = 8, m010 = 16, Present = 32
+  code <- yes[[1]] * 1
+
+  for (j in 2:n_periods) {
+    code <- code + yes[[j]] * 2^(j - 1)
+  }
+
+  # Require data in all six periods
+  valid <- terra::app(
+    !is.na(s),
+    fun = sum
+  ) == n_periods
+
+  # More robust than terra::ifel()
+  code <- terra::mask(
+    code,
+    valid,
+    maskvalues = 0
+  )
+
+  names(code) <- "period_combination_code"
+
+  return(code)
+}
+
+# ------------------------------------------------------------
+# 2D. DECODE COMBINATION
+# ------------------------------------------------------------
+
+decode_code <- function(code) {
+
+  bits <- as.logical(
+    intToBits(as.integer(code))[seq_len(n_periods)]
+  )
+
+  if (!any(bits)) {
+    return("None")
+  }
+
+  paste(
+    period_label_short[bits],
+    collapse = " + "
+  )
+}
+
+# ------------------------------------------------------------
+# 2E. LOAD DEM ON THE SDM GRID
+# ------------------------------------------------------------
+
+load_dem_on_grid <- function(island, target) {
+
+  f <- dem_files[[island]]
+
+  if (is.null(f) || is.na(f) || !file.exists(f)) {
+
+    warning(
+      "DEM unavailable for ", island,
+      ". Elevation will be NA."
+    )
+
+    return(NULL)
+  }
+
+  message("Loading DEM: ", island)
+
+  d <- terra::rast(f)[[1]]
+
+  # Transform the target extent to the DEM CRS
+  boundary <- terra::as.polygons(
+    terra::ext(target)
+  )
+
+  terra::crs(boundary) <- terra::crs(target)
+
+  boundary_dem <- terra::project(
+    boundary,
+    terra::crs(d)
+  )
+
+  # Crop the high-resolution DEM BEFORE resampling
+  d_crop <- terra::crop(
+    d,
+    terra::ext(boundary_dem),
+    snap = "out"
+  )
+
+  # Align DEM with the 100-m SDM grid
+  d_on_grid <- terra::project(
+    d_crop,
+    target[[1]],
+    method = "bilinear"
+  )
+
+  names(d_on_grid) <- "elevation_m"
+
+  if (!terra::compareGeom(
+    d_on_grid,
+    target[[1]],
+    stopOnError = FALSE
+  )) {
+    stop("DEM could not be aligned with SDM.")
+  }
+
+  message("DEM successfully aligned.")
+
+  return(d_on_grid)
+}
+
+# ============================================================
+# 3. MAIN ANALYSIS
+# ============================================================
+
+all_stats <- list()
+all_combos <- list()
+all_bands_list <- list()
+
+for (spp in target_species) {
+
+  if (!spp %in% names(species_info)) {
+    stop("Unknown species: ", spp)
+  }
+
+  sp_info <- species_info[[spp]]
+
+  sp_out <- file.path(out_root, spp)
+
+  dir.create(
+    sp_out,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+
+  for (island in sp_info$islands) {
+
+    message("\n====================================")
+    message("Working on ", spp, " / ", island)
+    message("====================================")
+
+    # --------------------------------------------------------
+    # 3A. LOAD SDM HINDCASTS
+    # --------------------------------------------------------
+
+    s <- load_stack(spp, island)
+
+    # --------------------------------------------------------
+    # 3B. SUITABLE-PERIOD COMBINATIONS
+    # --------------------------------------------------------
+
+    message("Calculating period combinations")
+
+    combination_map <- make_combination(s)
+
+    ff <- terra::freq(combination_map)
+
+    if (is.null(ff) || nrow(ff) == 0) {
+      stop("No valid combinations for ", spp, "/", island)
+    }
+
+    ff <- ff[
+      !is.na(ff$value),
+      ,
+      drop = FALSE
+    ]
+
+    ff$code <- as.integer(ff$value)
+
+    ff$n_periods <- vapply(
+      ff$code,
+      function(k) {
+        sum(
+          as.integer(
+            intToBits(k)[seq_len(n_periods)]
+          )
+        )
+      },
+      integer(1)
+    )
+
+    ff$periods_suitable <- vapply(
+      ff$code,
+      decode_code,
+      character(1)
+    )
+
+    combos <- data.frame(
+      species = spp,
+      island = island,
+      code = ff$code,
+      n_periods = ff$n_periods,
+      periods_suitable = ff$periods_suitable,
+      n_cells = ff$count
+    )
+
+    combos$percent_of_valid_cells <- round(
+      100 * combos$n_cells / sum(combos$n_cells),
+      3
+    )
+
+    combos <- combos[
+      order(combos$n_periods, -combos$n_cells),
+      ,
+      drop = FALSE
+    ]
+
+    write.csv(
+      combos,
+      file.path(
+        sp_out,
+        paste0(
+          spp, "_", island,
+          "_period_combinations.csv"
+        )
+      ),
+      row.names = FALSE
+    )
+
+    terra::writeRaster(
+      combination_map,
+      file.path(
+        sp_out,
+        paste0(
+          spp, "_", island,
+          "_period_combinations.tif"
+        )
+      ),
+      overwrite = TRUE,
+      gdal = "COMPRESS=LZW"
+    )
+
+    # Summary from 0 to 6 suitable periods
+    total_by_n <- aggregate(
+      n_cells ~ n_periods,
+      data = combos,
+      FUN = sum
+    )
+
+    total_by_n <- merge(
+      data.frame(n_periods = 0:n_periods),
+      total_by_n,
+      by = "n_periods",
+      all.x = TRUE
+    )
+
+    total_by_n$n_cells[
+      is.na(total_by_n$n_cells)
+    ] <- 0
+
+    total_by_n$percent_of_valid_cells <- round(
+      100 * total_by_n$n_cells /
+        sum(total_by_n$n_cells),
+      3
+    )
+
+    write.csv(
+      total_by_n,
+      file.path(
+        sp_out,
+        paste0(
+          spp, "_", island,
+          "_summary_0_to_6.csv"
+        )
+      ),
+      row.names = FALSE
+    )
+
+    all_combos[[paste(spp, island)]] <- combos
+
+    # --------------------------------------------------------
+    # 3C. SUITABLE AREA AND ELEVATION THROUGH TIME
+    # --------------------------------------------------------
+    message("Calculating suitable area, elevation quantiles and bands")
+
+    valid <- terra::app(!is.na(s), fun = sum) == n_periods
+    total_valid <- terra::global(valid, "sum", na.rm = TRUE)[1, 1]
+    if (!is.finite(total_valid) || total_valid < 1) {
+      stop("No cells shared by all periods")
+    }
+
+    d <- load_dem_on_grid(island, s[[1]])
+    pixel_km2 <- abs(prod(terra::res(s[[1]]))) / 1e6
+    stats <- vector("list", n_periods)
+    band_results <- list()
+
+    # One fixed denominator per elevation band, calculated on the
+    # common valid SDM domain (the same domain for all six periods).
+    if (!is.null(d)) {
+      z <- as.numeric(terra::values(d, mat = FALSE))
+      valid_v <- as.logical(terra::values(valid, mat = FALSE))
+      eligible <- !is.na(valid_v) & valid_v & is.finite(z)
+      bin_low <- floor(pmax(z, 0) / elevation_band_m) * elevation_band_m
+      total_by_band <- table(bin_low[eligible])
+      all_bands <- as.numeric(names(total_by_band))
+      if (!length(all_bands)) stop("DEM has no valid cells within SDM grid: ", island)
+      message("Available elevation bands: ", min(all_bands), " to ", max(all_bands), " m")
+    }
+
+    for (i in seq_len(n_periods)) {
+      message("  Processing ", period_label_short[i])
+      r <- s[[i]]
+      suitable <- terra::mask(r >= suitability_threshold, valid, maskvalues = 0)
+      suitable_n <- terra::global(suitable, "sum", na.rm = TRUE)[1, 1]
+      if (!is.finite(suitable_n)) suitable_n <- 0
+
+      # Quantiles describe *where* the suitable cells occur.
+      q10 <- q50 <- q90 <- NA_real_
+      n_with_dem <- NA_integer_
+
+      if (!is.null(d)) {
+        suitability_v <- as.numeric(terra::values(suitable, mat = FALSE))
+        good <- eligible & !is.na(suitability_v) & suitability_v == 1
+        elev <- z[good]
+        n_with_dem <- length(elev)
+
+        if (n_with_dem > 0L) {
+          q <- stats::quantile(elev, probs = c(0.1, 0.5, 0.9),
+                               na.rm = TRUE, names = FALSE)
+          q10 <- unname(q[1]); q50 <- unname(q[2]); q90 <- unname(q[3])
+        }
+
+        # Count suitable cells in each band, including bands with no suitable cells.
+        eligible_bins <- bin_low[good]
+        suitable_by_band <- table(eligible_bins)
+        bands <- data.frame(
+          species = spp, species_name = sp_info$name, island = island,
+          period = period_codes[i], period_label = period_label_short[i],
+          band_lower_m = all_bands,
+          band_upper_m = all_bands + elevation_band_m,
+          available_cells = as.integer(total_by_band[as.character(all_bands)]),
+          suitable_cells = as.integer(suitable_by_band[as.character(all_bands)])
+        )
+        bands$suitable_cells[is.na(bands$suitable_cells)] <- 0L
+        bands$suitable_area_km2 <- bands$suitable_cells * pixel_km2
+        bands$available_area_km2 <- bands$available_cells * pixel_km2
+        bands$percent_band_suitable <- 100 * bands$suitable_cells / bands$available_cells
+        band_results[[i]] <- bands
+      }
+
+      stats[[i]] <- data.frame(
+        species = spp, species_name = sp_info$name, island = island,
+        period = period_codes[i], period_label = period_label_short[i],
+        order_old_to_new = i, threshold = suitability_threshold,
+        valid_cells_all_periods = total_valid,
+        suitable_cells = suitable_n,
+        suitable_area_km2 = suitable_n * pixel_km2,
+        percent_valid_area_suitable = 100 * suitable_n / total_valid,
+        n_suitable_with_dem = n_with_dem,
+        elevation_q10_m = q10, elevation_median_m = q50,
+        elevation_q90_m = q90
+      )
+    }
+
+    stats <- do.call(rbind, stats)
+    present_area <- stats$suitable_area_km2[stats$period == "Present"]
+    if (length(present_area) != 1 || !is.finite(present_area) || present_area <= 0) {
+      stats$area_relative_to_present <- NA_real_
+      warning("Present suitable area unavailable: ", spp, "/", island)
+    } else {
+      stats$area_relative_to_present <- stats$suitable_area_km2 / present_area
+    }
+
+    write.csv(stats,
+      file.path(sp_out, paste0(spp, "_", island, "_temporal_statistics.csv")),
+      row.names = FALSE)
+    all_stats[[paste(spp, island)]] <- stats
+
+    if (length(band_results)) {
+      band_data <- do.call(rbind, band_results)
+      write.csv(band_data,
+        file.path(sp_out, paste0(spp, "_", island, "_elevation_bands.csv")),
+        row.names = FALSE)
+      all_bands_list[[paste(spp, island)]] <- band_data
+    }
+
+    print(stats)
+    message("Completed ", spp, " / ", island)
+  }
+}
+
+# ============================================================
+# 4. SAVE GLOBAL SUMMARY TABLES
+# ============================================================
+
+if (!length(all_stats)) {
+  stop("No analyses completed.")
+}
+
+combined_stats <- do.call(rbind, all_stats)
+combined_combos <- do.call(rbind, all_combos)
+
+write.csv(
+  combined_stats,
+  file.path(out_root, "ALL_temporal_statistics.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  combined_combos,
+  file.path(out_root, "ALL_period_combinations.csv"),
+  row.names = FALSE
+)
+
+# ============================================================
+# 5. FIGURES — TWO PDFs PER SPECIES / ISLAND
+# ============================================================
+# PDF 1: Suitable area + elevation quantiles (10th/50th/90th)
+# PDF 2: Suitable area + suitable % per elevation band heatmap
+# Heatmap colours are % of EACH band's available area suitable,
+# not km2 (km2 also exported to CSV).
+# ============================================================
+
+plot_df <- combined_stats
+plot_df$period_label <- factor(plot_df$period_label,
+                               levels = period_label_short, ordered = TRUE)
+
+# Two-panel PDF without external patchwork/cowplot dependencies.
+save_two_plots <- function(p_left, p_right, filename,
+                           width = 14, height = 6.5) {
+  grDevices::pdf(filename, width = width, height = height)
+  on.exit(grDevices::dev.off(), add = TRUE)
+  grid::grid.newpage()
+  grid::pushViewport(grid::viewport(layout = grid::grid.layout(
+    nrow = 1, ncol = 2, widths = grid::unit(c(1, 1.12), "null")
+  )))
+  print(p_left, vp = grid::viewport(layout.pos.row = 1, layout.pos.col = 1),
+        newpage = FALSE)
+  print(p_right, vp = grid::viewport(layout.pos.row = 1, layout.pos.col = 2),
+        newpage = FALSE)
+  grid::popViewport()
+}
+
+base_theme <- function() {
+  ggplot2::theme_classic(base_size = 12) +
+    ggplot2::theme(
+      panel.border = ggplot2::element_rect(color = "grey70", fill = NA),
+      axis.line = ggplot2::element_blank(),
+      axis.text.x = ggplot2::element_text(angle = 35, hjust = 1),
+      plot.title = ggplot2::element_text(face = "bold", size = 12),
+      legend.position = "bottom"
+    )
+}
+
+for (key in names(all_stats)) {
+  dfi <- all_stats[[key]]
+  spp <- as.character(dfi$species[1])
+  island <- as.character(dfi$island[1])
+  sp_out <- file.path(out_root, spp)
+  dfi$period_label <- factor(dfi$period_label,
+                             levels = period_label_short, ordered = TRUE)
+
+  p_area <- ggplot2::ggplot(dfi, ggplot2::aes(
+    x = period_label, y = area_relative_to_present, group = 1)) +
+    ggplot2::geom_hline(yintercept = 1, linetype = "dashed", color = "grey65") +
+    ggplot2::geom_line(linewidth = 0.9, color = species_colors[[spp]], na.rm = TRUE) +
+    ggplot2::geom_point(size = 2.5, color = species_colors[[spp]], na.rm = TRUE) +
+    ggplot2::labs(title = "A. Suitable habitat area", x = NULL,
+                  y = "Area relative to present (Present = 1)") +
+    base_theme()
+
+  if (all(is.na(dfi$elevation_median_m))) {
+    p_elev <- ggplot2::ggplot() +
+      ggplot2::annotate("text", x = 1, y = 1, label = "DEM not available") +
+      ggplot2::xlim(0, 2) + ggplot2::ylim(0, 2) +
+      ggplot2::labs(title = "B. Elevation of suitable habitat") +
+      ggplot2::theme_void()
+  } else {
+    # q10 approximates the lower elevational edge, much more stable than minimum.
+    # q90 represents the upper edge, less sensitive to one extreme cell than max.
+    p_elev <- ggplot2::ggplot(dfi, ggplot2::aes(x = period_label, group = 1)) +
+      ggplot2::geom_ribbon(
+        ggplot2::aes(ymin = elevation_q10_m, ymax = elevation_q90_m),
+        fill = species_colors[[spp]], alpha = 0.17, na.rm = TRUE
+      ) +
+      ggplot2::geom_line(ggplot2::aes(y = elevation_median_m),
+                         color = species_colors[[spp]], linewidth = 1) +
+      ggplot2::geom_point(ggplot2::aes(y = elevation_median_m),
+                          color = species_colors[[spp]], size = 2) +
+      ggplot2::geom_line(ggplot2::aes(y = elevation_q10_m),
+                         color = "#C16A36", linewidth = 0.7,
+                         linetype = "dashed") +
+      ggplot2::geom_line(ggplot2::aes(y = elevation_q90_m),
+                         color = "#666666", linewidth = 0.7,
+                         linetype = "dotted") +
+      ggplot2::labs(title = "B. Elevational distribution of suitable habitat",
+                    subtitle = "Lower 10% (dashed), median (solid), upper 90% (dotted)",
+                    x = NULL, y = "Elevation (m)") +
+      base_theme() +
+      ggplot2::theme(plot.subtitle = ggplot2::element_text(size = 9))
+  }
+
+  file1 <- file.path(sp_out, paste0(spp, "_", island,
+                                   "_01_Area_and_elevation_quantiles.pdf"))
+  save_two_plots(p_area, p_elev, file1)
+  message("Saved: ", file1)
+
+  # Second PDF: suitable area next to elevation-band heatmap
+  if (key %in% names(all_bands_list)) {
+    b <- all_bands_list[[key]]
+    b$period_label <- factor(b$period_label,
+                             levels = period_label_short, ordered = TRUE)
+    b$elevation_mid_m <- (b$band_lower_m + b$band_upper_m) / 2
+    p_heat <- ggplot2::ggplot(b, ggplot2::aes(
+      x = period_label, y = elevation_mid_m, fill = percent_band_suitable)) +
+      ggplot2::geom_tile(width = 0.96, height = elevation_band_m * 0.96) +
+      ggplot2::scale_fill_gradientn(
+        colours = c("#F2EFE6", "#DCE6C8", "#A8C98A", "#65A85B", "#14532D"),
+        limits = c(0, 100), name = "% of band\nsuitable"
+      ) +
+      ggplot2::scale_y_continuous(expand = ggplot2::expansion(add = 0)) +
+      ggplot2::labs(
+        title = paste0("B. Suitable habitat by elevation (", elevation_band_m, " m bands)"),
+        subtitle = "% suitable within each elevation band",
+        x = NULL, y = "Elevation (m)"
+      ) + base_theme() +
+      ggplot2::theme(legend.position = "right",
+                      plot.subtitle = ggplot2::element_text(size = 10))
+
+    file2 <- file.path(sp_out, paste0(spp, "_", island,
+                                     "_02_Area_and_elevation_heatmap.pdf"))
+    save_two_plots(p_area, p_heat, file2, width = 15, height = 7)
+    message("Saved: ", file2)
+  } else {
+    warning("No DEM; heatmap not generated for ", spp, "/", island)
+  }
+}
+
+message("DONE. Output folder: ", out_root)
+
+
+```
+
+## Spatial overlap of predicted suitability
+
+Compute within-species temporal matrices and between-species overlap for *B. hermosae* and *B. rupicola* on La Gomera. Use common valid cells across periods. Schoener's D and Warren's I compare normalized continuous suitability; Jaccard compares binary suitable cells (threshold 0.5, with sensitivity at 0.3 and 0.7). These are geographical comparisons, not environmental niche equivalency tests. Outputs are stored in `SDM_past/Temporal_suitability_overlap/`.
+
+```{r overlap_10}
+
+
+library(terra)
+library(ggplot2)
+
+# ============================================================
+# 1. SETTINGS
+# ============================================================
+
+target_species <- c("bpalm", "bherm", "brup")
+suitability_threshold <- 0.5
+
+work_dir <- normalizePath(Sys.getenv("BETHENCOURTIA_ROOT", unset = "."), winslash = "/", mustWork = TRUE)
+
+out_dir <- file.path(work_dir, "SDM_past", "Temporal_suitability_overlap")
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+
+species_settings <- list(
+  bpalm = list(name = "Bethencourtia palmensis", islands = c("LP", "TF")),
+  bherm = list(name = "Bethencourtia hermosae", islands = "LG"),
+  brup = list(name = "Bethencourtia rupicola", islands = "LG")
+)
+
+period_codes <- c("m200", "m129", "m105", "m060", "m010", "Present")
+period_labels <- c("22 ka BP", "14.9 ka BP", "12.5 ka BP",
+                   "8 ka BP", "3 ka BP", "Present")
+names(period_labels) <- period_codes
+
+# ============================================================
+# 2. LOAD SIX HINDCASTS FOR A SPECIES AND ISLAND
+# ============================================================
+
+load_hindcasts <- function(spp, island) {
+  files <- vapply(period_codes, function(period) {
+    file.path(
+      work_dir, "SDM_past", paste0(spp, "_SDM_hindcasts"),
+      paste0(spp, "_", island, "_", period, "_ensemble_global_0_1.tif")
+    )
+  }, character(1))
+
+  missing_files <- files[!file.exists(files)]
+  if (length(missing_files) > 0) {
+    stop("Missing hindcast TIFF(s) for ", spp, " / ", island,
+         ":\n", paste(missing_files, collapse = "\n"))
+  }
+
+  rr <- lapply(files, terra::rast)
+  layers <- vapply(rr, function(r) as.integer(terra::nlyr(r)), integer(1))
+  if (any(layers != 1L)) stop("Expected one suitability layer per TIFF.")
+
+  # All six periods of the same species must have identical geometry.
+  # Do not silently resample time-series maps.
+  for (i in seq_along(rr)[-1]) {
+    if (!terra::compareGeom(rr[[1]], rr[[i]], stopOnError = FALSE)) {
+      stop("Nonmatching geometry within ", spp, " / ", island,
+           ": ", files[i])
+    }
+  }
+
+  stack <- Reduce(function(a, b) c(a, b), rr)
+  names(stack) <- period_codes
+  stack
+}
+
+# ============================================================
+# 3. METRIC FUNCTIONS
+# ============================================================
+
+# Both inputs: numeric vectors on the SAME valid spatial cells.
+# All raster predictions must be finite and between 0 and 1.
+calculate_pair <- function(x, y, threshold = suitability_threshold) {
+  stopifnot(length(x) == length(y), length(x) > 0)
+  if (any(!is.finite(x)) || any(!is.finite(y)) ||
+      any(x < 0 | x > 1) || any(y < 0 | y > 1)) {
+    stop("Invalid suitability values (expected finite values in [0, 1]).")
+  }
+
+  total_x <- sum(x)
+  total_y <- sum(y)
+  if (total_x > 0 && total_y > 0) {
+    p <- x / total_x
+    q <- y / total_y
+    D <- 1 - 0.5 * sum(abs(p - q))
+    I <- 1 - 0.5 * sum((sqrt(p) - sqrt(q))^2)
+    D <- max(0, min(1, D))
+    I <- max(0, min(1, I))
+  } else {
+    D <- NA_real_
+    I <- NA_real_
+  }
+
+  bx <- x >= threshold
+  by <- y >= threshold
+  intersection <- sum(bx & by)
+  union <- sum(bx | by)
+  J <- if (union > 0) intersection / union else NA_real_
+
+  c(D = D, I = I, Jaccard = J,
+    intersection_cells = intersection, union_cells = union,
+    suitable_cells_1 = sum(bx), suitable_cells_2 = sum(by))
+}
+
+# Given a common-domain raster stack, compute three temporal 6x6 matrices.
+calculate_temporal_overlap <- function(stack, threshold = suitability_threshold) {
+  x <- terra::values(stack, mat = TRUE)
+  x <- x[stats::complete.cases(x), , drop = FALSE]
+  if (nrow(x) == 0L) stop("No shared valid cells across periods.")
+  if (any(!is.finite(x)) || any(x < 0 | x > 1)) {
+    stop("Suitability values must be in [0,1].")
+  }
+
+  k <- ncol(x)
+  labels <- unname(period_labels[names(stack)])
+  if (anyNA(labels)) stop("Unrecognized period labels in stack.")
+
+  # Explicit matrix construction avoids the pmin()/pmax() dimnames bug.
+  mats <- lapply(c("D", "I", "Jaccard"), function(z) {
+    matrix(NA_real_, nrow = k, ncol = k,
+           dimnames = list(labels, labels))
+  })
+  names(mats) <- c("D", "I", "Jaccard")
+
+  for (i in seq_len(k)) {
+    for (j in seq_len(k)) {
+      metrics <- calculate_pair(x[, i], x[, j], threshold)
+      for (metric in names(mats)) {
+        mats[[metric]][i, j] <- metrics[[metric]]
+      }
+    }
+  }
+
+  list(matrices = mats, n_valid_cells = nrow(x))
+}
+
+# ============================================================
+# 4. PLOT 6 x 6 TEMPORAL MATRICES
+# ============================================================
+
+plot_overlap_matrix <- function(mat, title) {
+  df <- as.data.frame(as.table(mat))
+  names(df) <- c("Period_1", "Period_2", "Overlap")
+  df$Period_1 <- factor(df$Period_1, levels = unname(period_labels))
+  df$Period_2 <- factor(df$Period_2, levels = rev(unname(period_labels)))
+  df$label <- ifelse(is.na(df$Overlap), "NA", sprintf("%.2f", df$Overlap))
+  df$white_text <- !is.na(df$Overlap) & df$Overlap > 0.65
+
+  ggplot(df, aes(Period_1, Period_2, fill = Overlap)) +
+    geom_tile(color = "white", linewidth = 0.8) +
+    geom_text(aes(label = label, color = white_text), size = 3.6) +
+    scale_color_manual(values = c("FALSE" = "black", "TRUE" = "white"),
+                       guide = "none") +
+    scale_fill_gradient(low = "#F2EFE6", high = "#14532D",
+                        limits = c(0, 1), na.value = "grey85",
+                        name = "Overlap") +
+    coord_equal() +
+    labs(title = title, x = NULL, y = NULL) +
+    theme_minimal(base_size = 11) +
+    theme(panel.grid = element_blank(),
+          axis.text.x = element_text(angle = 40, hjust = 1),
+          plot.title = element_text(face = "bold", hjust = 0.5))
+}
+
+# ============================================================
+# 5. WITHIN-SPECIES TEMPORAL OVERLAP (THREE MATRICES EACH)
+# ============================================================
+
+within_summary <- list()
+
+for (spp in target_species) {
+  if (!spp %in% names(species_settings)) stop("Unknown species: ", spp)
+
+  for (island in species_settings[[spp]]$islands) {
+    message("\nWITHIN SPECIES: ", spp, " / ", island)
+    s <- load_hindcasts(spp, island)
+    result <- calculate_temporal_overlap(s, suitability_threshold)
+
+    species_out <- file.path(out_dir, spp)
+    dir.create(species_out, recursive = TRUE, showWarnings = FALSE)
+
+    plot_list <- list()
+    for (metric in names(result$matrices)) {
+      mat <- result$matrices[[metric]]
+      write.csv(mat, file.path(species_out,
+                 paste0(spp, "_", island, "_", metric, "_overlap.csv")))
+
+      metric_title <- switch(metric,
+                             D = "Schoener's D",
+                             I = "Warren's I",
+                             Jaccard = paste0("Jaccard (threshold = ",
+                                              suitability_threshold, ")"))
+      pp <- plot_overlap_matrix(
+        mat, paste0(species_settings[[spp]]$name, " — ", island,
+                    "\n", metric_title))
+      plot_list[[metric]] <- pp
+      ggsave(file.path(species_out,
+             paste0(spp, "_", island, "_", metric, "_overlap.pdf")),
+             plot = pp, width = 7, height = 6)
+    }
+
+    # Three-page combined PDF
+    combined_file <- file.path(species_out,
+                    paste0(spp, "_", island, "_ALL_overlap_indices.pdf"))
+    grDevices::pdf(combined_file, width = 7, height = 6)
+    for (pp in plot_list) print(pp)
+    grDevices::dev.off()
+
+    within_summary[[paste(spp, island, sep = "_")]] <- data.frame(
+      species = spp, island = island,
+      threshold = suitability_threshold,
+      common_valid_cells = result$n_valid_cells
+    )
+    message("Saved matrices and PDFs for ", spp, " / ", island,
+            "; cells = ", result$n_valid_cells)
+  }
+}
+
+if (length(within_summary)) {
+  write.csv(do.call(rbind, within_summary),
+            file.path(out_dir, "WITHIN_species_comparison_domains.csv"),
+            row.names = FALSE)
+}
+
+# ============================================================
+# 6. BETWEEN SPECIES (B. HERMOSAE vs B. RUPICOLA)
+#    SAME PERIOD, LA GOMERA
+# ============================================================
+
+message("\nBETWEEN SPECIES: bherm vs brup / LG")
+
+herm <- load_hindcasts("bherm", "LG")
+rup <- load_hindcasts("brup", "LG")
+
+# The spatial grids must match. Use bilinear interpolation for continuous
+# suitability only if needed. This is not a re-fitting of the SDMs.
+if (!terra::compareGeom(herm, rup, stopOnError = FALSE)) {
+  message("Aligning B. rupicola raster grid to B. hermosae.")
+  rup <- terra::project(rup, herm, method = "bilinear")
+}
+
+if (!terra::compareGeom(herm, rup, stopOnError = FALSE)) {
+  stop("The two species' raster grids could not be aligned.")
+}
+
+# ONE intersection of valid cells for BOTH species and ALL periods.
+# This keeps D/I/J comparable through time.
+xy <- terra::values(c(herm, rup), mat = TRUE)
+xy <- xy[stats::complete.cases(xy), , drop = FALSE]
+if (nrow(xy) == 0L) stop("No common valid La Gomera cells.")
+if (any(!is.finite(xy)) || any(xy < 0 | xy > 1)) {
+  stop("Values outside [0, 1] after loading/alignment.")
+}
+
+n_periods <- length(period_codes)
+herm_values <- xy[, seq_len(n_periods), drop = FALSE]
+rup_values <- xy[, n_periods + seq_len(n_periods), drop = FALSE]
+
+between_rows <- lapply(seq_len(n_periods), function(i) {
+  metrics <- calculate_pair(herm_values[, i], rup_values[, i],
+                            suitability_threshold)
+  data.frame(
+    period = period_codes[i],
+    period_label = unname(period_labels[i]),
+    Schoener_D = unname(metrics["D"]),
+    Warren_I = unname(metrics["I"]),
+    Jaccard = unname(metrics["Jaccard"]),
+    intersection_cells = unname(metrics["intersection_cells"]),
+    union_cells = unname(metrics["union_cells"]),
+    suitable_cells_hermosae = unname(metrics["suitable_cells_1"]),
+    suitable_cells_rupicola = unname(metrics["suitable_cells_2"]),
+    common_valid_cells = nrow(xy)
+  )
+})
+results_between <- do.call(rbind, between_rows)
+rownames(results_between) <- NULL
+
+between_dir <- file.path(out_dir, "Between_species_La_Gomera")
+dir.create(between_dir, recursive = TRUE, showWarnings = FALSE)
+
+write.csv(results_between,
+          file.path(between_dir, "bherm_vs_brup_temporal_overlap.csv"),
+          row.names = FALSE)
+print(results_between)
+
+# ============================================================
+# 7. BETWEEN-SPECIES OVERLAP TRAJECTORY (THREE FACETS)
+# ============================================================
+
+plot_data <- data.frame(
+  period_label = rep(results_between$period_label, times = 3),
+  index = rep(c("Schoener's D", "Warren's I", "Jaccard"),
+              each = nrow(results_between)),
+  overlap = c(results_between$Schoener_D,
+              results_between$Warren_I,
+              results_between$Jaccard)
+)
+plot_data$period_label <- factor(plot_data$period_label,
+                                  levels = unname(period_labels), ordered = TRUE)
+plot_data$index <- factor(plot_data$index,
+  levels = c("Schoener's D", "Warren's I", "Jaccard"))
+
+p_between <- ggplot(plot_data,
+                    aes(x = period_label, y = overlap, group = index)) +
+  geom_line(color = "#375623", linewidth = 1, na.rm = TRUE) +
+  geom_point(color = "#375623", size = 3, na.rm = TRUE) +
+  facet_wrap(~index, ncol = 1) +
+  scale_y_continuous(limits = c(0, 1), breaks = seq(0, 1, 0.2)) +
+  labs(title = "Historical suitability overlap in La Gomera",
+       subtitle = paste0("B. hermosae vs B. rupicola | Jaccard threshold = ",
+                         suitability_threshold),
+       x = NULL, y = "Spatial overlap (0–1)") +
+  theme_classic(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1),
+        strip.text = element_text(face = "bold"),
+        plot.title = element_text(face = "bold"),
+        plot.margin = margin(15, 15, 15, 15))
+
+print(p_between)
+ggsave(file.path(between_dir, "bherm_vs_brup_temporal_overlap.pdf"),
+       plot = p_between, width = 9, height = 9)
+ggsave(file.path(between_dir, "bherm_vs_brup_temporal_overlap.png"),
+       plot = p_between, width = 9, height = 9, dpi = 300)
+
+message("\nDONE — Within-species matrices and between-species trajectory saved to:\n",
+        out_dir)
+
+# Methodological notes:
+# * D/I normalize suitability over the same geographic cells, so they
+#   measure relative spatial pattern, not differences in absolute area.
+# * Jaccard uses binary suitable habitat (suitability >= threshold).
+# * All comparisons are geographic/spatial, NOT ecological niche equivalency
+#   tests in environmental space.
+# * All six projections assume present-day niche relationships remain valid
+#   in the past. These are potential habitats, not verified historical ranges.
+
+
+# ============================================================
+# 8. EXTRA FIGURE — JACCARD THRESHOLD SENSITIVITY
+#    B. hermosae vs B. rupicola / La Gomera
+#    Preserve ALL previous results and figures unchanged.
+# ============================================================
+
+jaccard_thresholds <- c(0.3, 0.5, 0.7)
+
+# herm_values / rup_values were created in Section 6 using exactly
+# the same valid spatial cells for both species and all six periods.
+# Therefore the threshold comparisons are directly comparable.
+
+jaccard_sensitivity <- do.call(rbind, lapply(jaccard_thresholds, function(th) {
+  do.call(rbind, lapply(seq_along(period_codes), function(i) {
+    a <- herm_values[, i] >= th
+    b <- rup_values[, i] >= th
+
+    shared <- sum(a & b)
+    union <- sum(a | b)
+
+    data.frame(
+      period = period_codes[i],
+      period_label = unname(period_labels[i]),
+      threshold = th,
+      Jaccard = if (union > 0) shared / union else NA_real_,
+      suitable_cells_hermosae = sum(a),
+      suitable_cells_rupicola = sum(b),
+      intersection_cells = shared,
+      union_cells = union,
+      common_valid_cells = nrow(herm_values)
+    )
+  }))
+}))
+
+rownames(jaccard_sensitivity) <- NULL
+jaccard_sensitivity$period_label <- factor(
+  jaccard_sensitivity$period_label,
+  levels = unname(period_labels),
+  ordered = TRUE
+)
+jaccard_sensitivity$threshold_label <- factor(
+  sprintf("Threshold = %.1f", jaccard_sensitivity$threshold),
+  levels = sprintf("Threshold = %.1f", jaccard_thresholds)
+)
+
+# A zero Jaccard with union > 0 indicates no overlap.
+# NA indicates NO suitable cells for either species at that threshold.
+print(jaccard_sensitivity)
+
+csv_sensitivity <- file.path(
+  between_dir, "bherm_vs_brup_Jaccard_threshold_sensitivity.csv"
+)
+write.csv(jaccard_sensitivity, csv_sensitivity, row.names = FALSE)
+
+p_jaccard_sensitivity <- ggplot(
+  jaccard_sensitivity,
+  aes(x = period_label, y = Jaccard,
+      color = threshold_label, group = threshold_label)
+) +
+  geom_line(linewidth = 1.15, na.rm = TRUE) +
+  geom_point(size = 3, na.rm = TRUE) +
+  scale_color_manual(
+    values = c("Threshold = 0.3" = "#1F4E79",
+               "Threshold = 0.5" = "#375623",
+               "Threshold = 0.7" = "#B45F06"),
+    drop = FALSE
+  ) +
+  scale_y_continuous(
+    limits = c(0, 1),
+    breaks = seq(0, 1, by = 0.2),
+    expand = expansion(mult = c(0.02, 0.04))
+  ) +
+  labs(
+    title = "Historical overlap of suitable habitat in La Gomera",
+    subtitle = "B. hermosae vs B. rupicola | Jaccard threshold sensitivity",
+    x = NULL,
+    y = "Jaccard overlap (0–1)",
+    color = "Suitability threshold",
+    caption = paste(
+      "Jaccard = shared suitable cells / cells suitable for either species.",
+      "NA means neither species has suitable cells at that threshold."
+    )
+  ) +
+  theme_classic(base_size = 13) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    axis.text.x = element_text(angle = 35, hjust = 1),
+    legend.position = "bottom",
+    plot.caption = element_text(size = 9, hjust = 0),
+    plot.margin = margin(15, 20, 15, 15)
+  )
+
+print(p_jaccard_sensitivity)
+
+pdf_sensitivity <- file.path(
+  between_dir, "bherm_vs_brup_Jaccard_threshold_sensitivity.pdf"
+)
+ggsave(pdf_sensitivity, plot = p_jaccard_sensitivity,
+       width = 10, height = 6.5, units = "in")
+
+message("Jaccard threshold sensitivity PDF: ", pdf_sensitivity)
+message("Jaccard threshold sensitivity CSV: ", csv_sensitivity)
+
+```
+
+Historical projections transfer contemporary species–environment associations to reconstructed climates. Spatial overlap is not evidence of historical coexistence, connectivity or causation of divergence.
+
+# BETHENCOURTIA — COMBINED SUITABLE-AREA TRAJECTORIES
+Standalone plotting script. Reuses temporal_statistics.csv.
+No re-running SDMs, no DEM needed.
+============================================================
+
+
+```{r step_11}
+
+# ============================================================
+# One figure, four trajectories:
+# 1. B. hermosae
+# 2. B. palmensis (La Palma)
+# 3. B. palmensis (Tenerife)
+# 4. B. rupicola
+#
+# Reads existing temporal_statistics.csv files.
+# No SDM recalculation required.
+# ============================================================
+
+library(ggplot2)
+
+# ============================================================
+# 1. DIRECTORIES
+# ============================================================
+
+work_dir <- normalizePath(Sys.getenv("BETHENCOURTIA_ROOT", unset = "."), winslash = "/", mustWork = TRUE)
+
+out_dir <- file.path(
+  work_dir,
+  "SDM_past",
+  "Temporal_trajectories_and_period_combinations"
+)
+
+# ============================================================
+# 2. FIND AND LOAD ALL FOUR DATASETS
+# ============================================================
+
+file_info <- data.frame(
+  species = c("bherm", "bpalm", "bpalm", "brup"),
+  island = c("LG", "LP", "TF", "LG"),
+  stringsAsFactors = FALSE
+)
+
+files <- mapply(
+  function(sp, isl) {
+    file.path(
+      out_dir,
+      sp,
+      paste0(sp, "_", isl, "_temporal_statistics.csv")
+    )
+  },
+  file_info$species,
+  file_info$island,
+  USE.NAMES = FALSE
+)
+
+# Only load results that already exist
+available <- file.exists(files)
+
+if (!any(available)) {
+  stop("No temporal statistics CSV files found.")
+}
+
+if (any(!available)) {
+  warning(
+    "Missing files (these groups will not be plotted):\n",
+    paste(files[!available], collapse = "\n")
+  )
+}
+
+all_stats <- do.call(
+  rbind,
+  lapply(files[available], read.csv)
+)
+
+# ============================================================
+# 3. DEFINE THE FOUR GROUPS
+# ============================================================
+
+all_stats$group <- NA_character_
+
+all_stats$group[
+  all_stats$species == "bherm"
+] <- "B. hermosae"
+
+all_stats$group[
+  all_stats$species == "bpalm" &
+    all_stats$island == "LP"
+] <- "B. palmensis (La Palma)"
+
+all_stats$group[
+  all_stats$species == "bpalm" &
+    all_stats$island == "TF"
+] <- "B. palmensis (Tenerife)"
+
+all_stats$group[
+  all_stats$species == "brup"
+] <- "B. rupicola"
+
+if (any(is.na(all_stats$group))) {
+  stop("Some groups could not be identified.")
+}
+
+# ============================================================
+# 4. ORDER THE SIX CLIMATIC PERIODS
+# ============================================================
+
+period_order <- c(
+  "22 ka BP",
+  "14.9 ka BP",
+  "12.5 ka BP",
+  "8 ka BP",
+  "3 ka BP",
+  "Present"
+)
+
+all_stats$period_label <- factor(
+  all_stats$period_label,
+  levels = period_order,
+  ordered = TRUE
+)
+
+# ============================================================
+# 5. SET GROUP ORDER AND COLOURS
+# ============================================================
+
+group_order <- c(
+  "B. hermosae",
+  "B. palmensis (La Palma)",
+  "B. palmensis (Tenerife)",
+  "B. rupicola"
+)
+
+all_stats$group <- factor(
+  all_stats$group,
+  levels = group_order
+)
+
+group_colors <- c(
+  "B. hermosae" = "#FF0000",
+  "B. palmensis (La Palma)" = "#1F4E79",
+  "B. palmensis (Tenerife)" = "#8FAADC",
+  "B. rupicola" = "#375623"
+)
+
+# ============================================================
+# 6. CHECK THAT DATA ARE COMPLETE
+# ============================================================
+
+if (!"area_relative_to_present" %in% names(all_stats)) {
+  stop("Column 'area_relative_to_present' is missing.")
+}
+
+if (any(is.na(all_stats$period_label))) {
+  stop("Unrecognized period labels in the CSV files.")
+}
+
+check <- aggregate(
+  period_label ~ group,
+  data = all_stats,
+  FUN = length
+)
+
+print(check)
+
+# ============================================================
+# 7. COMBINED FIGURE
+# ============================================================
+
+p <- ggplot(
+  all_stats,
+  aes(
+    x = period_label,
+    y = area_relative_to_present,
+    color = group,
+    group = group
+  )
+) +
+
+  # Present-day reference = 1
+  geom_hline(
+    yintercept = 1,
+    linetype = "dashed",
+    linewidth = 0.45,
+    color = "grey55"
+  ) +
+
+  geom_line(
+    linewidth = 1.1,
+    na.rm = TRUE
+  ) +
+
+  geom_point(
+    size = 3,
+    na.rm = TRUE
+  ) +
+
+  scale_color_manual(
+    values = group_colors,
+    breaks = group_order,
+    drop = TRUE
+  ) +
+
+  scale_x_discrete(
+    drop = FALSE
+  ) +
+
+  scale_y_continuous(
+    expand = expansion(mult = c(0.04, 0.08))
+  ) +
+
+  labs(
+    title = "Temporal trajectories of climatically suitable area",
+    subtitle = "Suitable area relative to the present (Present = 1)",
+    x = NULL,
+    y = "Suitable area relative to present",
+    color = NULL
+  ) +
+
+  theme_classic(base_size = 13) +
+
+  theme(
+    plot.title = element_text(
+      face = "bold",
+      size = 14,
+      margin = margin(b = 7)
+    ),
+
+    plot.subtitle = element_text(
+      size = 11,
+      color = "grey35",
+      margin = margin(b = 16)
+    ),
+
+    panel.border = element_rect(
+      color = "grey50",
+      fill = NA,
+      linewidth = 0.4
+    ),
+
+    axis.line = element_blank(),
+
+    axis.text.x = element_text(
+      angle = 30,
+      hjust = 1,
+      size = 11
+    ),
+
+    axis.text.y = element_text(size = 11),
+
+    axis.title.y = element_text(
+      margin = margin(r = 12)
+    ),
+
+    legend.position = "bottom",
+
+    legend.text = element_text(size = 11),
+
+    legend.key.width = grid::unit(1.5, "cm"),
+
+    plot.margin = margin(15, 20, 15, 15)
+  ) +
+
+  guides(
+    color = guide_legend(
+      nrow = 2,
+      byrow = TRUE,
+      override.aes = list(
+        linewidth = 1.2,
+        size = 3
+      )
+    )
+  )
+
+# Display in RStudio
+print(p)
+
+# ============================================================
+# 8. EXPORT PDF
+# ============================================================
+
+pdf_file <- file.path(
+  out_dir,
+  "ALL_Bethencourtia_suitable_area_combined.pdf"
+)
+
+ggsave(
+  filename = pdf_file,
+  plot = p,
+  width = 10,
+  height = 10,
+  units = "in",
+  device = grDevices::cairo_pdf
+)
+
+# ============================================================
+# 9. EXPORT DATA USED IN THE FIGURE
+# ============================================================
+
+write.csv(
+  all_stats,
+  file.path(
+    out_dir,
+    "ALL_Bethencourtia_suitable_area_combined.csv"
+  ),
+  row.names = FALSE
+)
+
+message("DONE!")
+message("Figure saved to: ", pdf_file)
+
+```
+

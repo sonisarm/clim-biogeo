@@ -1,0 +1,1692 @@
+---
+title: "Bethencourtia: present-day species distribution modelling"
+output: html_document
+date: "2026-10-12"
+---
+
+# Present-day species distribution modelling
+
+Run the setup and configuration, select one species, and execute the sections in order. Repeat for all three species before producing combined summaries and historical projections. The publication retained 85, 38 and 65 presences for *B. palmensis*, *B. rupicola* and *B. hermosae*, respectively. Predictor selection is documented in section 4B.
+
+# Load libraries
+```{r setup, include=FALSE, message=FALSE}
+#devtools::install_github("biomodhub/biomod2")
+library(biomod2)
+library(terra)
+library(sf)
+library(dplyr)
+library(ggplot2)
+library(readxl)
+# Set an absolute project root once; subsequent working-directory changes
+# (e.g. during BIOMOD2 fitting) must not change the input/output root.
+Sys.setenv(BETHENCOURTIA_ROOT = normalizePath(
+  Sys.getenv("BETHENCOURTIA_ROOT", unset = "."),
+  winslash = "/", mustWork = TRUE
+))
+
+```
+
+# Load data
+
+```{r step_02}
+work_dir <- normalizePath(Sys.getenv("BETHENCOURTIA_ROOT", unset = "."), winslash = "/", mustWork = TRUE)
+if (!dir.exists(work_dir)) stop("No se encuentra work_dir: ", work_dir)
+setwd(work_dir)
+
+
+cfg <- list(
+  raster = 'data/environment/CanaryClim/CanaryClim_merged_climate_topo_snow.tif',
+  samples = 'data/occurrences/samples.xlsx',
+  sheet = 'TodasG',
+  # Fuentes adicionales: se cargan automáticamente según spp.
+  extra_csv = list(
+    bpalm = c(
+      "data/occurrences/coords_reyesbet_2023.csv",
+      "data/occurrences/GBIF_Bpalm_UTM_final.csv"
+    ),
+    bherm = character(0), brup = character(0)
+  ),
+  biota_shp = c(
+    bpalm = NA_character_,
+    bherm = "data/occurrences/bherm/Bethencourtia_hermosae_precision_1.shp",
+    brup = "data/occurrences/brup/Bethencourtia_rupicola_precision_1.shp"
+  ),
+  # CSV: reconoce X/Y y x/y como UTM 28N; lon/lat como EPSG:4326.
+  # Para otros nombres/CRS, completar csv_overrides con una entrada por archivo.
+  # Ejemplo: 'coords_reyesbet_2023.csv' = list(x='Easting', y='Northing',
+  #                                          crs='EPSG:32628', sep=';', dec=',')
+  csv_overrides = list(),
+  samples_crs = 'EPSG:32628',
+  masks = c(
+    TF = 'data/environment/Vegetacion/TFVEGREAL/tfmvreal.shp',
+    LP = 'data/environment/Vegetacion/LPVEGREAL/lpmvreal.shp',
+    LG = 'data/environment/Vegetacion/LGVEGREAL/lgmvreal.shp'),
+  out = 'SDM_presente', seed = 42L, n_runs = 10L, pa_per_presence = 5L,
+  thinning_m = 100,       # punto inicial a 100 m; revisar sensibilidad 100/250/500 m
+  cv_block_m = 1000,     # provisional: ajustar a autocorrelación y distribución
+  cv_buffer_m = 100,     # excluir entrenamiento cercano a validación, sin añadirlo a validación     # excluir entrenamiento demasiado próximo a validación
+  train_fraction = 0.8,
+  # Zona BIOTA: un punto representativo, NO vértices ni todas sus celdas.
+  # Se excluyen zonas cuyo radio aproximado (mitad diagonal bbox) exceda 250 m.
+  # No equivale a precisión observacional; revisar metadatos BIOTA.
+  max_zone_radius_m = 1000,
+  ensemble_threshold = 0.8,
+  algorithms = c('GLM', 'GBM', 'RF'), n_cpu = 1L
+)
+dir.create(cfg$out, recursive = TRUE, showWarnings = FALSE)
+writeLines(capture.output(sessionInfo()), file.path(cfg$out, 'sessionInfo.txt'))
+
+```
+
+# 1. Species and calibration area
+
+Select one species. The island mask is applied before environmental exploration and pseudoabsence sampling. Changing the calibration area requires rerunning preprocessing.
+
+```{r species_selection_03}
+# Select the species code below.
+spp <- 'bherm'  # 'bpalm', 'brup' o 'bherm'
+
+species_names <- c(bpalm = 'Bethencourtia palmensis',
+                   brup = 'Bethencourtia rupicola',
+                   bherm = 'Bethencourtia hermosae')
+if (!spp %in% names(species_names)) stop('Especie no reconocida: ', spp)
+sp <- unname(species_names[spp])
+```
+
+
+```{r step_04}
+predictors <- list(bpalm = NULL, brup = NULL, bherm = NULL)
+# Calibration islands are selected automatically by species.
+# bpalm: Tenerife + La Palma; brup y bherm: La Gomera.
+islands <- list(bpalm = c('TF', 'LP'), brup = 'LG', bherm = 'LG')
+selected_islands <- islands[[spp]]
+stopifnot(length(selected_islands) > 0, all(selected_islands %in% names(cfg$masks)))
+message(sp, ' | Islas de calibración: ', paste(selected_islands, collapse = ', '))
+out <- file.path(cfg$out, spp)
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+out <- normalizePath(out, mustWork = TRUE)
+saveRDS(list(cfg = cfg, sp = sp, spp = spp), file.path(out, 'configuration.rds'))
+
+```
+
+# 2. Environmental rasters and calibration area
+```{r raster_1_05}
+merged <- terra::rast(cfg$raster)
+if (!nzchar(terra::crs(merged))) stop('Raster sin CRS: verificar origen.')
+```
+
+Candidate predictors include bioclimatic and topographic variables and snow-related layers where applicable.
+
+```{r raster_2_06}
+candidates <- names(merged)[grepl('bio|slope|TPI|TWI|snow', names(merged), ignore.case = TRUE)]
+if (spp %in% c('brup', 'bherm')) {
+  candidates <- candidates[!grepl('snow', candidates, ignore.case = TRUE)]
+}
+if (length(candidates) < 2) stop('No se reconocen al menos dos variables candidatas.')
+areas <- lapply(cfg$masks[selected_islands], function(p) {
+  z <- sf::st_read(p, quiet = TRUE)
+  if (is.na(sf::st_crs(z))) stop('Máscara sin CRS: ', p)
+  sf::st_transform(sf::st_make_valid(z), terra::crs(merged))
+})
+study_area <- sf::st_sf(geometry = sf::st_union(do.call(c, lapply(areas, sf::st_geometry))))
+sf::st_write(study_area, file.path(out, 'calibration_area.gpkg'),
+             delete_dsn = TRUE, quiet = TRUE)
+message('Área de calibración guardada: ', file.path(out, 'calibration_area.gpkg'))
+raster.all <- terra::mask(terra::crop(merged[[candidates]], terra::vect(study_area)),
+                          terra::vect(study_area))
+
+# Reference raster geometry; predictor selection follows PCA.
+raster.final <- raster.all
+# Sin sobrescribir CRS ni mezclar raster::extract con SpatRaster.
+```
+
+```{r check_07}
+plot(raster.all[[1]], main = paste("Calibration area:", sp))
+plot(terra::vect(study_area), add = TRUE, border = "red")
+```
+
+
+
+
+# 3. Occurrence records and BIOTA grid cells
+```{r step_08}
+read_points <- function(d, x, y, input_crs, source) {
+  if (!all(c(x, y) %in% names(d))) stop('Faltan columnas ', x, '/', y, ' en ', source)
+  d$x <- suppressWarnings(as.numeric(d[[x]]))
+  d$y <- suppressWarnings(as.numeric(d[[y]]))
+  bad <- !is.finite(d$x) | !is.finite(d$y)
+  if (any(bad)) warning(sum(bad), ' coordenadas inválidas en ', source)
+  d <- d[!bad, c('x', 'y'), drop = FALSE]
+  p <- sf::st_as_sf(d, coords = c('x', 'y'), crs = input_crs)
+  p$source <- rep(source, nrow(p))
+  p$zone_radius_m <- rep(0, nrow(p))
+  sf::st_transform(p, 'EPSG:32628')
+}
+if (grepl('\\.xlsx?$', cfg$samples, ignore.case = TRUE)) {
+  dat <- readxl::read_excel(cfg$samples, sheet = cfg$sheet)
+} else {
+  dat <- read.csv(cfg$samples, check.names = FALSE)
+}
+if (!'Species' %in% names(dat)) stop('Muestras: falta columna Species.')
+points <- read_points(dat[trimws(dat$Species) == sp & !is.na(dat$Species), ],
+                      'X', 'Y', cfg$samples_crs, 'samples')
+```
+
+## Approximate occurrences from BIOTA
+
+For *B. hermosae* and *B. rupicola*, retain precise occurrences and use BIOTA precision-1 grid cells (approximately 500 m). Extract the observed slope range from precise records. Within each BIOTA cell, retain valid 100-m environmental cells in that slope range and select up to three nearest to known occurrences, excluding duplicate cells. Label their centres as approximate BIOTA presences and exclude all BIOTA cells from pseudoabsence sampling.
+
+The three-cell limit reduces the contribution of inferred presences but does not establish independent observations. Slope-based selection introduces a deliberate topographic bias; subsequent slope associations are not independent evidence of habitat selection. Sensitivity to excluding approximate records can be evaluated separately.
+
+```{r step_09}
+read_extra_csv <- function(path, overrides = list()) {
+  if (!file.exists(path)) stop('No se encuentra CSV: ', path)
+  spec <- overrides[[basename(path)]]
+  header <- readLines(path, n = 1, warn = FALSE)
+  sep <- if (!is.null(spec$sep)) spec$sep else if (grepl(';', header, fixed = TRUE)) ';' else ','
+  dec <- if (!is.null(spec$dec)) spec$dec else if (sep == ';') ',' else '.'
+  d <- read.table(path, header = TRUE, sep = sep, dec = dec,
+                  check.names = FALSE, stringsAsFactors = FALSE, fileEncoding = 'UTF-8-BOM')
+  names(d) <- trimws(names(d))
+  if (!is.null(spec)) {
+    x <- spec$x; y <- spec$y; input_crs <- spec$crs
+    if (is.null(x) || is.null(y) || is.null(input_crs)) {
+      stop('csv_overrides debe indicar x, y y crs para ', basename(path))
+    }
+  } else {
+    low <- tolower(names(d))
+    pairs <- list(c('x', 'y'), c('lon', 'lat'), c('longitude', 'latitude'),
+                  c('decimallongitude', 'decimallatitude'))
+    hits <- Filter(function(pair) all(pair %in% low), pairs)
+    if (length(hits) != 1 || anyDuplicated(low)) {
+      stop('Columnas ambiguas en ', basename(path), ': ', paste(names(d), collapse=', '),
+           '. Completar cfg$csv_overrides para este archivo.')
+    }
+    pair <- hits[[1]]
+    x <- names(d)[match(pair[1], low)]; y <- names(d)[match(pair[2], low)]
+    input_crs <- if (identical(pair, c('x', 'y'))) 'EPSG:32628' else 'EPSG:4326'
+    xx <- suppressWarnings(as.numeric(d[[x]])); yy <- suppressWarnings(as.numeric(d[[y]]))
+    ok <- is.finite(xx) & is.finite(yy)
+    if (!any(ok)) stop('No hay coordenadas numéricas en ', basename(path))
+    if (input_crs == 'EPSG:32628' && all(abs(xx[ok]) <= 180 & abs(yy[ok]) <= 90)) {
+      stop('X/Y parecen longitud/latitud en ', basename(path),
+           '. Indicar CRS real en cfg$csv_overrides; no asignar UTM a grados.')
+    }
+    if (input_crs == 'EPSG:4326' && any(abs(xx[ok]) > 180 | abs(yy[ok]) > 90)) {
+      stop('lon/lat fuera de rango: revisar columnas y CRS en ', basename(path))
+    }
+  }
+  message('CSV: ', basename(path), ' | columnas ', x, '/', y, ' | CRS ', input_crs)
+  read_points(d, x, y, input_crs, basename(path))
+}
+for (csv_path in cfg$extra_csv[[spp]]) {
+  points <- rbind(points, read_extra_csv(csv_path, cfg$csv_overrides))
+}
+
+
+# 3. BIOTA: SELECT UP TO 3 CELLS PER GRID
+# Both B. rupicola and B. hermosae:
+# Select the nearest 100-m cells within the observed slope range
+
+shp_path <- unname(cfg$biota_shp[spp])
+
+if (!is.na(shp_path) && nzchar(shp_path)) {
+
+  # 1. Load BIOTA polygons
+  zones <- sf::st_read(shp_path, quiet = TRUE)
+
+  zones <- sf::st_transform(
+    sf::st_make_valid(zones),
+    terra::crs(raster.all)
+  )
+
+  zones <- zones[!sf::st_is_empty(zones), ]
+
+  if (!all(as.character(sf::st_geometry_type(zones)) %in%
+           c("POLYGON", "MULTIPOLYGON"))) {
+    stop("Expected polygon geometries in BIOTA.")
+  }
+
+  # 2. Identify precise presence cells
+  precise <- points[points$source == "samples", ]
+
+  precise_xy <- sf::st_coordinates(
+    sf::st_transform(precise, terra::crs(raster.all))
+  )
+
+  precise_cells <- unique(na.omit(
+    terra::cellFromXY(raster.all, precise_xy)
+  ))
+
+  if (!length(precise_cells)) {
+    stop("No precise presence cells found.")
+  }
+
+  reference_xy <- terra::xyFromCell(
+    raster.all, precise_cells
+  )
+
+  reference_sf <- sf::st_as_sf(
+    as.data.frame(reference_xy),
+    coords = c("x", "y"),
+    crs = terra::crs(raster.all)
+  )
+
+  reference_sf <- sf::st_transform(reference_sf, 32628)
+
+  # 3. SLOPE FILTER FOR BOTH SPECIES
+  # Each species uses its own observed slope range
+
+  slope_name <- names(raster.all)[
+    tolower(names(raster.all)) == "slope"
+  ]
+
+  if (length(slope_name) != 1) {
+    stop("Slope layer not found in raster.all.")
+  }
+
+  slope_raster <- raster.all[[slope_name]]
+
+  # Extract slope values from precise presence cells
+  slope_values <- terra::extract(
+    slope_raster, reference_xy
+  )[[1]]
+
+  slope_values <- slope_values[is.finite(slope_values)]
+
+  if (!length(slope_values)) {
+    stop("No valid slope values at precise presences.")
+  }
+
+  slope_min <- min(slope_values)
+  slope_max <- max(slope_values)
+
+  message(
+    sp, " | Observed slope range: ",
+    round(slope_min, 2), " - ",
+    round(slope_max, 2)
+  )
+
+  # 4. Select up to 3 additional 100-m cells per BIOTA grid
+  max_cells_per_grid <- 3
+
+  biota_cells <- integer(0)
+  biota_radius <- numeric(0)
+
+  audit <- data.frame(
+    grid = integer(0),
+    candidate_cells = integer(0),
+    eligible_cells = integer(0),
+    selected_cells = integer(0)
+  )
+
+  for (i in seq_len(nrow(zones))) {
+
+    grid <- terra::vect(zones[i, ])
+
+    # Identify 100-m environmental cells inside BIOTA grid
+    template <- terra::crop(raster.all[[1]], grid)
+
+    grid_raster <- terra::rasterize(
+      grid,
+      template,
+      field = 1,
+      background = NA,
+      touches = FALSE
+    )
+
+    local_cells <- which(
+      !is.na(terra::values(grid_raster, mat = FALSE))
+    )
+
+    if (!length(local_cells)) next
+
+    xy <- terra::xyFromCell(grid_raster, local_cells)
+
+    cell_ids <- terra::cellFromXY(raster.all, xy)
+
+    # Exclude precise cells and previously selected BIOTA cells
+    keep <- !is.na(cell_ids) &
+      !cell_ids %in% c(precise_cells, biota_cells)
+
+    xy <- xy[keep, , drop = FALSE]
+    cell_ids <- cell_ids[keep]
+
+    n_candidates <- length(cell_ids)
+
+    if (!length(cell_ids)) next
+
+    # 5. Exclude cells without environmental data
+    env_values <- terra::extract(
+      raster.all[[1]], xy
+    )[[1]]
+
+    keep <- is.finite(env_values)
+
+    # APPLY SLOPE FILTER TO BOTH SPECIES
+    candidate_slope <- terra::extract(
+      slope_raster, xy
+    )[[1]]
+
+    keep <- keep &
+      is.finite(candidate_slope) &
+      candidate_slope >= slope_min &
+      candidate_slope <= slope_max
+
+    xy <- xy[keep, , drop = FALSE]
+    cell_ids <- cell_ids[keep]
+
+    n_eligible <- length(cell_ids)
+
+    if (!length(cell_ids)) {
+
+      audit <- rbind(audit, data.frame(
+        grid = i,
+        candidate_cells = n_candidates,
+        eligible_cells = 0,
+        selected_cells = 0
+      ))
+
+      next
+    }
+
+    # 6. Calculate distances to precise presence cells
+    candidate_sf <- sf::st_as_sf(
+      as.data.frame(xy),
+      coords = c("x", "y"),
+      crs = terra::crs(raster.all)
+    )
+
+    candidate_sf <- sf::st_transform(
+      candidate_sf, 32628
+    )
+
+    distances <- sf::st_distance(
+      candidate_sf, reference_sf
+    )
+
+    min_distance <- apply(
+      as.matrix(distances), 1, min
+    )
+
+    # Select up to 3 nearest eligible cells
+    selected <- head(
+      order(min_distance, cell_ids),
+      max_cells_per_grid
+    )
+
+    new_cells <- cell_ids[selected]
+
+    biota_cells <- c(biota_cells, new_cells)
+
+    # Preserve approximate spatial uncertainty
+    b <- sf::st_bbox(zones[i, ])
+
+    radius <- sqrt(
+      (b["xmax"] - b["xmin"])^2 +
+      (b["ymax"] - b["ymin"])^2
+    ) / 2
+
+    biota_radius <- c(
+      biota_radius,
+      rep(as.numeric(radius), length(new_cells))
+    )
+
+    audit <- rbind(audit, data.frame(
+      grid = i,
+      candidate_cells = n_candidates,
+      eligible_cells = n_eligible,
+      selected_cells = length(new_cells)
+    ))
+  }
+
+  # 7. Convert selected cells into approximate presence points
+  if (length(biota_cells) > 0) {
+
+    biota_xy <- terra::xyFromCell(
+      raster.all, biota_cells
+    )
+
+    biota_points <- sf::st_as_sf(
+      as.data.frame(biota_xy),
+      coords = c("x", "y"),
+      crs = terra::crs(raster.all)
+    )
+
+    biota_points <- sf::st_transform(
+      biota_points, 32628
+    )
+
+    biota_points$source <- "BIOTA_zone"
+    biota_points$zone_radius_m <- biota_radius
+
+    points <- rbind(points, biota_points)
+  }
+
+  # 8. Save selection summary
+  write.csv(
+    audit,
+    file.path(out, "BIOTA_selected_cells.csv"),
+    row.names = FALSE
+  )
+
+  print(audit)
+
+  message(
+    sp, " | BIOTA: ", length(biota_cells),
+    " additional 100-m cells selected from ",
+    nrow(zones), " grids."
+  )
+}
+
+# CHECK
+table(points$source)
+
+
+```
+
+Observed slope ranges (degrees): *B. rupicola*, 34.1–50.48; *B. hermosae*, 27.95–40.56.
+
+
+# 4. Filter occurrence records
+
+```{r step_10}
+# 1. Número inicial de registros de todas las fuentes
+n_raw <- nrow(points)
+
+# 2. Conservar únicamente puntos dentro del área de estudio
+inside <- lengths(
+  sf::st_intersects(
+    points,
+    sf::st_transform(study_area, 32628)
+  )
+) > 0
+
+points <- points[inside, ]
+
+# 3. Eliminar puntos sin datos en la primera capa ambiental
+# Todavía no comprobamos todas las variables:
+# eso se hará después de seleccionar los predictores del SDM.
+env <- terra::extract(
+  raster.all[[1]],
+  terra::vect(points),
+  ID = FALSE
+)
+
+points <- points[complete.cases(env), ]
+n_valid <- nrow(points)
+
+if (!n_valid) {
+  stop(
+    "Ninguna presencia válida: revisar CRS, columnas, ",
+    "máscaras y capas ambientales."
+  )
+}
+
+# 4. Ordenar los registros antes de eliminar duplicados por celda
+# Priorizar coordenadas puntuales frente a puntos representativos
+# de zonas BIOTA, según zone_radius_m.
+# Entre registros con igual prioridad, el orden es aleatorio
+# pero reproducible gracias a la semilla.
+set.seed(cfg$seed)
+
+points <- points[
+  order(points$zone_radius_m, runif(nrow(points))),
+]
+
+# 5. Conservar UNA presencia por celda del raster
+# Varios registros dentro de una misma celda reciben los mismos
+# valores ambientales: conservamos solamente el primero.
+xy_raster <- sf::st_coordinates(
+  sf::st_transform(points, terra::crs(raster.all))
+)
+
+cell <- terra::cellFromXY(raster.all, xy_raster)
+
+points <- points[!duplicated(cell), ]
+n_cells <- nrow(points)
+
+# 6. FILTRO OPCIONAL POR DISTANCIA — DESACTIVADO
+#
+# Este filtro reduciría también la concentración de puntos próximos
+# situados en celdas DIFERENTES.
+#
+# Recorre los puntos en el orden establecido arriba y conserva
+# un punto solo si está separado de TODOS los ya conservados
+# al menos por cfg$thinning_m.
+#
+# Las distancias se calculan en metros porque points está en
+# EPSG:32628. El resultado depende de la distancia y del orden.
+# No garantiza independencia espacial y puede eliminar puntos
+# próximos que tengan condiciones ambientales diferentes.
+#
+# Para activarlo en el futuro:
+# - Elegir una distancia positiva en cfg$thinning_m.
+# - Quitar el # de las líneas de código siguientes.
+#
+# keep <- integer(0)
+#
+# for (i in seq_len(nrow(points))) {
+#   if (
+#     !length(keep) ||
+#     all(
+#       as.numeric(
+#         sf::st_distance(points[i, ], points[keep, ])
+#       ) >= cfg$thinning_m
+#     )
+#   ) {
+#     keep <- c(keep, i)
+#   }
+# }
+#
+# points <- points[keep, ]
+
+# 7. Comprobar el número de presencias retenidas
+# Este límite es una comprobación práctica, no una garantía
+# de que haya suficientes datos para ajustar un buen SDM.
+if (nrow(points) < 15) {
+  stop(
+    "Menos de 15 presencias tras filtrar; ",
+    "revisar datos/configuración antes de modelar."
+  )
+}
+
+# 8. Guardar las presencias filtradas
+sf::st_write(
+  points,
+  file.path(out, "presences_filtered.gpkg"),
+  delete_dsn = TRUE,
+  quiet = TRUE
+)
+
+XY <- as.data.frame(
+  sf::st_coordinates(
+    sf::st_transform(points, terra::crs(raster.all))
+  )
+)
+
+names(XY) <- c("x", "y")
+
+write.csv(
+  XY,
+  file.path(out, "presences_filtered.csv"),
+  row.names = FALSE
+)
+
+# 9. Guardar el resumen del filtrado
+# Sin el filtro por distancia, unique_cells y retained serán iguales.
+write.csv(
+  data.frame(
+    Species = sp,
+    raw = n_raw,
+    valid = n_valid,
+    unique_cells = n_cells,
+    retained = nrow(points)
+  ),
+  file.path(out, "presence_filter_counts.csv"),
+  row.names = FALSE
+)
+
+table(points$source)
+nrow(points)
+```
+
+
+
+# 4A. Explore environmental predictors
+
+PCA is fitted to available environmental conditions; presence records are projected as supplementary observations.
+
+```{r step_11}
+# ============================================================
+# PCA, CORRELATIONS AND ENVIRONMENTAL CONTRAST
+# ============================================================
+
+# If gridExtra is missing, install it once:
+# install.packages("gridExtra")
+
+if (!requireNamespace("gridExtra", quietly = TRUE)) {
+  stop("Install gridExtra using install.packages('gridExtra').")
+}
+
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+
+# ------------------------------------------------------------
+# 1. Sample the available environment
+# ------------------------------------------------------------
+
+set.seed(cfg$seed)
+
+bg0 <- as.data.frame(
+  terra::spatSample(
+    raster.all,
+    size = 10000,
+    method = "random",
+    na.rm = FALSE,
+    as.df = TRUE
+  )
+)
+
+# Exclude variables with insufficient data or no variation.
+usable <- vapply(bg0, function(z) {
+  z <- z[is.finite(z)]
+  length(z) >= 20 && is.finite(sd(z)) && sd(z) > 0
+}, logical(1))
+
+if (any(!usable)) {
+  message(
+    "Excluded from PCA due to insufficient data or variation: ",
+    paste(names(bg0)[!usable], collapse = ", ")
+  )
+}
+
+pca_vars <- names(bg0)[usable]
+
+if (length(pca_vars) < 2) {
+  stop("Fewer than two usable variables for PCA.")
+}
+
+# Retain pixels with complete data.
+bg <- bg0[, pca_vars, drop = FALSE]
+bg <- bg[
+  apply(bg, 1, function(z) all(is.finite(z))),
+  ,
+  drop = FALSE
+]
+
+if (nrow(bg) < 20) {
+  stop("Too few complete pixels for PCA; check the layers.")
+}
+
+# Check variation again after removing rows.
+usable_complete <- vapply(
+  bg,
+  function(z) is.finite(sd(z)) && sd(z) > 0,
+  logical(1)
+)
+
+if (any(!usable_complete)) {
+  message(
+    "Variables that are constant after filtering rows: ",
+    paste(names(bg)[!usable_complete], collapse = ", ")
+  )
+}
+
+bg <- bg[, usable_complete, drop = FALSE]
+pca_vars <- names(bg)
+
+if (length(pca_vars) < 2) {
+  stop("Fewer than two variables with variation.")
+}
+
+# ------------------------------------------------------------
+# 2. Extract environmental values at presence locations
+# ------------------------------------------------------------
+
+pres0 <- as.data.frame(
+  terra::extract(
+    raster.all[[pca_vars]],
+    terra::vect(points),
+    ID = FALSE
+  )
+)
+
+pres_ok <- apply(
+  pres0,
+  1,
+  function(z) all(is.finite(z))
+)
+
+pres <- pres0[pres_ok, , drop = FALSE]
+
+if (nrow(pres) < 3) {
+  stop("Fewer than three presence records with complete data for this exploration.")
+}
+
+# This exclusion applies ONLY to the exploration of all candidate variables.
+# It does not modify points or permanently remove these presence records.
+message(
+  "Presence records used in the PCA exploration: ",
+  nrow(pres), "/", nrow(points)
+)
+
+# ------------------------------------------------------------
+# 3. PCA of the available environment
+# ------------------------------------------------------------
+
+# Standardization allows variables with different units to be compared.
+pca <- prcomp(
+  bg,
+  center = TRUE,
+  scale. = TRUE
+)
+
+if (pca$sdev[2] <= sqrt(.Machine$double.eps)) {
+  stop("There are not two components with sufficient variation.")
+}
+
+saveRDS(
+  pca,
+  file.path(out, "PCA_all_candidates.rds")
+)
+
+variance <- data.frame(
+  axis = paste0("PC", seq_along(pca$sdev)),
+  proportion = pca$sdev^2 / sum(pca$sdev^2)
+)
+
+write.csv(
+  variance,
+  file.path(out, "PCA_variance.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  pca$rotation,
+  file.path(out, "PCA_loadings.csv")
+)
+
+pct <- round(100 * variance$proportion[1:2], 1)
+
+# Presence records are projected onto the SAME PCA.
+background_scores <- as.data.frame(
+  pca$x[, 1:2, drop = FALSE]
+)
+
+presence_scores <- as.data.frame(
+  predict(pca, newdata = pres)[, 1:2, drop = FALSE]
+)
+
+# ------------------------------------------------------------
+# 4. Correlations among all variables
+# ------------------------------------------------------------
+
+cor_bg <- cor(bg)
+
+# Some variables may be constant only at presence locations.
+# In that case, their correlations will be NA.
+cor_pres <- suppressWarnings(cor(pres))
+
+write.csv(
+  cor_bg,
+  file.path(out, "correlations_all_background.csv")
+)
+
+write.csv(
+  cor_pres,
+  file.path(out, "correlations_all_presences.csv")
+)
+
+# All variable pairs, excluding the diagonal and duplicate symmetric pairs.
+idx <- which(upper.tri(cor_bg), arr.ind = TRUE)
+
+correlation_pairs <- data.frame(
+  variable_1 = rownames(cor_bg)[idx[, 1]],
+  variable_2 = colnames(cor_bg)[idx[, 2]],
+  r_background = cor_bg[idx],
+  r_presences = cor_pres[idx]
+)
+
+write.csv(
+  correlation_pairs,
+  file.path(out, "correlation_pairs_all.csv"),
+  row.names = FALSE
+)
+
+# Flag high correlations in the background OR at presence locations.
+# The threshold of 0.75 is a configurable reference value.
+correlation_threshold <- 0.75
+
+high_bg <- abs(correlation_pairs$r_background) >=
+  correlation_threshold
+
+high_pres <- is.finite(correlation_pairs$r_presences) &
+  abs(correlation_pairs$r_presences) >= correlation_threshold
+
+pairs <- correlation_pairs[high_bg | high_pres, , drop = FALSE]
+
+write.csv(
+  pairs,
+  file.path(out, "highly_correlated_pairs_075.csv"),
+  row.names = FALSE
+)
+
+# ------------------------------------------------------------
+# 5. Correlation circle
+# ------------------------------------------------------------
+
+# Correlation of each variable with PC1 and PC2.
+# Do not confuse this with predictive importance in the SDM.
+circle <- as.data.frame(
+  cor(bg, pca$x[, 1:2, drop = FALSE])
+)
+
+circle$variable <- rownames(circle)
+
+write.csv(
+  circle,
+  file.path(out, "PCA_correlation_circle_coordinates.csv"),
+  row.names = FALSE
+)
+
+angles <- seq(0, 2 * pi, length.out = 200)
+
+unit_circle <- data.frame(
+  x = cos(angles),
+  y = sin(angles)
+)
+
+p_circle <- ggplot() +
+  geom_path(
+    data = unit_circle,
+    aes(x, y),
+    colour = "grey65"
+  ) +
+  geom_hline(yintercept = 0, colour = "grey85") +
+  geom_vline(xintercept = 0, colour = "grey85") +
+  geom_segment(
+    data = circle,
+    aes(x = 0, y = 0, xend = PC1, yend = PC2),
+    arrow = grid::arrow(length = grid::unit(0.15, "cm")),
+    colour = "#357B86"
+  ) +
+  coord_equal(
+    xlim = c(-1.2, 1.2),
+    ylim = c(-1.2, 1.2)
+  ) +
+  theme_bw(base_size = 12) +
+  theme(panel.grid.minor = element_blank()) +
+  labs(
+    title = "B. Correlation circle",
+    x = paste0("PC1 (", pct[1], "%)"),
+    y = paste0("PC2 (", pct[2], "%)")
+  )
+
+# If ggrepel is available, separate labels to improve readability.
+# Optional: install.packages("ggrepel")
+if (requireNamespace("ggrepel", quietly = TRUE)) {
+  p_circle <- p_circle +
+    ggrepel::geom_text_repel(
+      data = circle,
+      aes(PC1, PC2, label = variable),
+      size = 3,
+      max.overlaps = Inf,
+      seed = cfg$seed
+    )
+} else {
+  p_circle <- p_circle +
+    geom_text(
+      data = circle,
+      aes(PC1, PC2, label = variable),
+      size = 3,
+      vjust = -0.5
+    )
+}
+
+# ------------------------------------------------------------
+# 6. Presence locations and available environment
+# ------------------------------------------------------------
+
+p_space <- ggplot() +
+  geom_hline(yintercept = 0, colour = "grey85") +
+  geom_vline(xintercept = 0, colour = "grey85") +
+  geom_point(
+    data = background_scores,
+    aes(PC1, PC2, colour = "Available environment"),
+    size = 0.7,
+    alpha = 0.20
+  ) +
+  geom_point(
+    data = presence_scores,
+    aes(PC1, PC2, colour = "Presences"),
+    size = 2,
+    alpha = 0.85
+  ) +
+  scale_colour_manual(
+    name = NULL,
+    values = c(
+      "Available environment" = "grey65",
+      "Presences" = "#B83838"
+    )
+  ) +
+  coord_equal() +
+  theme_bw(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    panel.grid.minor = element_blank()
+  ) +
+  labs(
+    title = "A. Presence locations and available environment",
+    x = paste0("PC1 (", pct[1], "%)"),
+    y = paste0("PC2 (", pct[2], "%)")
+  )
+
+# ------------------------------------------------------------
+# 7. Combined figure
+# ------------------------------------------------------------
+
+figure_pca <- gridExtra::arrangeGrob(
+  p_space,
+  p_circle,
+  ncol = 2,
+  widths = c(1.1, 1),
+  top = grid::textGrob(
+    sp,
+    gp = grid::gpar(fontsize = 16, fontface = "italic")
+  )
+)
+
+grid::grid.newpage()
+grid::grid.draw(figure_pca)
+
+ggsave(
+  file.path(out, "PCA_presences_and_circle.pdf"),
+  plot = figure_pca,
+  width = 15,
+  height = 7
+)
+
+ggsave(
+  file.path(out, "PCA_presences_and_circle.png"),
+  plot = figure_pca,
+  width = 15,
+  height = 7,
+  dpi = 300
+)
+
+# ------------------------------------------------------------
+# 8. Environmental contrast for each variable
+# ------------------------------------------------------------
+
+# Standardized contrast:
+# (mean at presence locations − background mean) / background SD
+#
+# Positive: presence records occur at relatively higher values.
+# Negative: presence records occur at relatively lower values.
+# High |contrast|: a larger difference between the two means.
+#
+# This is DESCRIPTIVE: it does not demonstrate causality or SDM importance.
+# A contrast close to zero does not rule out a relationship:
+# the species may occupy intermediate values or respond
+# nonlinearly.
+
+contrast <- data.frame(
+  Species = sp,
+  variable = pca_vars,
+  n_presences = nrow(pres),
+  n_background = nrow(bg),
+  mean_presence = vapply(pres, mean, numeric(1)),
+  mean_background = vapply(bg, mean, numeric(1)),
+  sd_presence = vapply(pres, sd, numeric(1)),
+  sd_background = vapply(bg, sd, numeric(1)),
+  row.names = NULL
+)
+
+contrast$standardized_contrast <- (
+  contrast$mean_presence - contrast$mean_background
+) / contrast$sd_background
+
+contrast$absolute_contrast <- abs(
+  contrast$standardized_contrast
+)
+
+# Spread of environmental values at presence locations relative to the background.
+# <1: less spread at presence locations; this alone does not demonstrate selection.
+contrast$sd_ratio <- contrast$sd_presence /
+  contrast$sd_background
+
+# How well each variable is represented by PC1–PC2.
+# Close to 1: well represented; close to 0: examine other components.
+contrast$representation_PC1_PC2 <- (
+  circle$PC1^2 + circle$PC2^2
+)[match(contrast$variable, circle$variable)]
+
+# Variables correlated with each candidate variable.
+contrast$correlated_with <- vapply(
+  contrast$variable,
+  function(v) {
+    neighbours <- c(
+      pairs$variable_2[pairs$variable_1 == v],
+      pairs$variable_1[pairs$variable_2 == v]
+    )
+    paste(sort(unique(neighbours)), collapse = "; ")
+  },
+  character(1)
+)
+
+contrast <- contrast[
+  order(contrast$absolute_contrast, decreasing = TRUE),
+]
+
+contrast$contrast_rank <- seq_len(nrow(contrast))
+
+write.csv(
+  contrast,
+  file.path(out, "variable_environmental_contrast.csv"),
+  row.names = FALSE
+)
+
+print(
+  contrast[, c(
+    "variable",
+    "standardized_contrast",
+    "sd_ratio",
+    "representation_PC1_PC2",
+    "correlated_with"
+  )],
+  row.names = FALSE
+)
+
+message(
+  "Largest contrast between means: ",
+  contrast$variable[1],
+  ". This does not identify the most important variable in the SDM."
+)
+
+# ------------------------------------------------------------
+# 9. Clustering variables by correlation
+# ------------------------------------------------------------
+
+pdf(
+  file.path(out, "correlation_clustering_all.pdf"),
+  width = 10,
+  height = 7
+)
+
+tryCatch({
+  plot(
+    hclust(as.dist(1 - abs(cor_bg))),
+    main = paste(sp, "— background correlations"),
+    xlab = "",
+    sub = "",
+    ylab = "1 − |r|"
+  )
+  abline(
+    h = 1 - correlation_threshold,
+    lty = 2,
+    col = "red"
+  )
+}, finally = dev.off())
+
+print(pairs)
+
+message(
+  "PCA completed: ",
+  nrow(bg), " background pixels and ",
+  nrow(pres), "/", nrow(points),
+  " presence records with complete data. Results saved in: ",
+  out
+)
+```
+
+
+# 4B. Select predictors
+
+The following species-specific selections are those used in the study.
+ 
+ B. palmensis:
+```{r step_12}
+ if (spp == 'bpalm') predictors[[spp]] <- c('bio_01','bio_02','bio_12','bio_14','Slope')
+```
+
+B. hermosae
+```{r step_13}
+ if (spp == 'bherm') predictors[[spp]] <- c('bio_03','bio_12','Slope')
+```
+
+B. rupicola
+```{r step_14}
+ if (spp == 'brup')  predictors[[spp]] <- c('bio_04','bio_12', 'Slope')
+```
+
+
+Selection considers ecological relevance, redundancy and transferability. PCA loadings are not measures of predictive importance.
+
+
+```{r step_15}
+var <- predictors[[spp]]
+if (is.null(var) || !length(var)) {
+  stop('PCA terminada. Revisar figuras/correlaciones; definir predictors[[spp]] en 4B ',
+       'y continuar desde var <- predictors[[spp]], sin repetir las secciones 0–4A.')
+}
+if (anyDuplicated(var)) stop('Hay predictores repetidos en la selección.')
+missing_vars <- setdiff(var, pca_vars)
+if (length(missing_vars)) stop('Variables no disponibles/utilizables: ', paste(missing_vars, collapse=', '))
+raster.final <- raster.all[[var]]
+# Remove occurrences missing any selected predictor.
+env_selected <- terra::extract(raster.final, terra::vect(points), ID = FALSE)
+valid_selected <- apply(env_selected, 1, function(z) all(is.finite(z)))
+message('Presencias excluidas por NA en selección final: ', sum(!valid_selected))
+points <- points[valid_selected, ]
+if (nrow(points) < 15) stop('Menos de 15 presencias finales: revisar datos y selección.')
+XY <- as.data.frame(sf::st_coordinates(sf::st_transform(points, terra::crs(raster.final))))
+names(XY) <- c('x', 'y')
+write.csv(XY, file.path(out, 'presences_filtered.csv'), row.names = FALSE)
+sf::st_write(points, file.path(out, 'presences_filtered.gpkg'), delete_dsn = TRUE, quiet = TRUE)
+terra::writeRaster(raster.final, file.path(out, 'predictors_present.tif'), overwrite = TRUE)
+write.csv(data.frame(variable = var), file.path(out, 'selected_predictors.csv'), row.names = FALSE)
+saveRDS(list(cfg = cfg, sp = sp, spp = spp, predictors = var), file.path(out, 'configuration.rds'))
+
+```
+
+# 5. Pseudoabsence sampling
+
+Use cells with valid values for all retained predictors.
+
+```{r step_16}
+valid <- terra::app(raster.final, function(x) {
+  if (is.matrix(x)) as.integer(rowSums(!is.finite(x)) == 0)
+  else as.integer(all(is.finite(x)))
+})
+cells <- which(terra::values(valid, mat = FALSE) == 1L)
+presence_cells <- terra::cellFromXY(raster.final, as.matrix(XY))
+cells <- setdiff(cells, presence_cells)
+```
+
+Exclude known BIOTA zones from pseudoabsence sampling, including uncertain occurrence locations.
+
+```{r step_17}
+if (!is.na(shp_path) && nzchar(shp_path) && nrow(zones)) {
+  zone_mask <- terra::rasterize(terra::vect(sf::st_transform(zones, terra::crs(raster.final))),
+                               raster.final[[1]], field = 1, background = NA, touches = TRUE)
+  cells <- setdiff(cells, which(!is.na(terra::values(zone_mask, mat = FALSE))))
+}
+if (length(cells) < 100) stop('Muy pocas celdas disponibles para pseudoausencias.')
+set.seed(cfg$seed)
+# Reproducible pseudoabsence sampling proportional to occurrence count.
+# Revisar sensibilidad (p. ej. ratios 3, 5 y 10); no maximizar TSS artificialmente.
+n_pa_target <- as.integer(cfg$pa_per_presence * nrow(XY))
+pa_cells <- sample(cells, min(n_pa_target, length(cells)))
+message('Pseudoausencias seleccionadas: ', length(pa_cells),
+        ' | presencias: ', nrow(XY), ' | islas: ', paste(selected_islands, collapse = ', '))
+Background.xy <- as.data.frame(terra::xyFromCell(raster.final, pa_cells))
+myResp.xy <- rbind(XY, Background.xy)
+myResp <- c(rep(1, nrow(XY)), rep(NA_real_, nrow(Background.xy)))
+
+# Coordinates supplied as a matrix: no ID argument is needed.
+myExpl <- as.data.frame(
+  terra::extract(raster.final, as.matrix(myResp.xy))
+)
+
+# Check that each location has one row of environmental values.
+stopifnot(
+  nrow(myExpl) == nrow(myResp.xy),
+  identical(names(myExpl), names(raster.final))
+)
+stopifnot(all(complete.cases(myExpl)))
+write.csv(cor(myExpl), file.path(out, 'predictor_correlations.csv'))
+if (any(abs(cor(myExpl)[upper.tri(cor(myExpl))]) > 0.75)) {
+  warning('Predictores correlacionados >0.75: revisar antes de interpretar importancia.')
+}
+if (any(vapply(myExpl, sd, numeric(1)) == 0)) stop('Predictor constante: revisar selección.')
+
+round(cor(myExpl), 3)
+```
+
+# 6–8. Spatial validation, model fitting and evaluation
+
+```{r step_18}
+# 6. DIEZ PARTICIONES ESPACIALES --------------------------------------------
+# Assign whole blocks to training or validation, with a buffer.
+#  The 80% refers to blocks, not necessarily observations.
+cv_points <- sf::st_as_sf(myResp.xy, coords = c('x', 'y'), crs = terra::crs(raster.final))
+cv_points <- sf::st_transform(cv_points, 32628)
+utm <- sf::st_coordinates(cv_points)
+blocks <- paste(floor(utm[, 1] / cfg$cv_block_m), floor(utm[, 2] / cfg$cv_block_m), sep = '_')
+ids <- unique(blocks)
+if (length(unique(blocks[seq_len(nrow(XY))])) < 5) stop('Presencias en menos de 5 bloques: revisar escala CV.')
+response <- ifelse(is.na(myResp), 0L, 1L)
+set.seed(cfg$seed)
+cv <- matrix(NA, nrow = length(myResp), ncol = cfg$n_runs)
+for (run in seq_len(cfg$n_runs)) {
+  found <- FALSE
+  for (attempt in seq_len(500)) {
+    train_blocks <- sample(ids, max(1L, floor(length(ids) * cfg$train_fraction)))
+    tr <- blocks %in% train_blocks
+    va <- !tr
+    # El buffer elimina puntos de entrenamiento SIN convertirlos en validación.
+    if (cfg$cv_buffer_m > 0 && any(tr) && any(va)) {
+      near <- lengths(sf::st_is_within_distance(cv_points[tr, ], cv_points[va, ],
+                                               dist = cfg$cv_buffer_m)) > 0
+      tr[which(tr)[near]] <- FALSE
+    }
+if (
+  sum(response[tr] == 1) >= 10 &&
+  sum(response[va] == 1) >= 10 &&
+  sum(response[tr] == 0) >= 5 &&
+  sum(response[va] == 0) >= 5
+) {
+      cv[, run] <- ifelse(tr, TRUE, ifelse(va, FALSE, NA))
+      found <- TRUE
+      break
+    }
+  }
+  if (!found) stop('No se logró una partición espacial válida. Revisar bloques/buffer y muestreo.')
+}
+colnames(cv) <- paste0('_PA1_RUN', seq_len(cfg$n_runs))
+write.csv(cv, file.path(out, 'CV_spatial_partitions.csv'), row.names = FALSE)
+write.csv(data.frame(myResp.xy, response = response, block = blocks),
+          file.path(out, 'CV_point_blocks.csv'), row.names = FALSE)
+
+# biomod2 guarda archivos relativos: conservar esta carpeta para reutilizar modelos.
+previous_wd <- getwd()
+setwd(out)
+tryCatch({
+  myBiomodData <- BIOMOD_FormatingData(
+    resp.var = myResp, resp.xy = myResp.xy, expl.var = myExpl, resp.name = spp,
+    PA.strategy = 'user.defined',
+    PA.user.table = matrix(TRUE, nrow = length(myResp), ncol = 1,
+                           dimnames = list(NULL, 'PA1')),
+    seed.val = cfg$seed)
+  # El conjunto de pseudoausencias ya se seleccionó en la sección 5.
+  # TRUE incluye las presencias y los puntos NA de fondo; no vuelve a muestrearlos.
+  
+# 7. MODELOS Y ENSEMBLES -------------------------------------------------
+  myBiomodModelOut <- BIOMOD_Modeling(
+    bm.format = myBiomodData, modeling.id = 'PresentSpatialCV',
+    models = cfg$algorithms, CV.strategy = 'user.defined', CV.user.table = cv,
+    CV.do.full.models = FALSE, OPT.strategy = 'default',
+    metric.eval = c('ROC', 'TSS', 'BOYCE'), var.import = 10, prevalence = 0.5,
+    nb.cpu = cfg$n_cpu, seed.val = cfg$seed)
+  eval_models <- as.data.frame(get_evaluations(myBiomodModelOut))
+  write.csv(eval_models, 'evaluations_individual.csv', row.names = FALSE)
+  # Comprobar los 30 modelos; no resumir silenciosamente repeticiones fallidas.
+  tss <- eval_models %>% filter(metric.eval == 'TSS', grepl('^RUN[0-9]+$', run))
+  if (nrow(tss) != cfg$n_runs * length(cfg$algorithms) || any(!is.finite(tss$validation))) {
+    stop('Faltan modelos/TSS de validación: revisar evaluations_individual.csv.')
+  }
+  # Ensemble por repetición: todas sus técnicas comparten datos de validación.
+  # Sin filtro TSS para mantener las 10 repeticiones; global sí filtra >=0.8.
+  myBiomodEM_runs <- BIOMOD_EnsembleModeling(
+    bm.mod = myBiomodModelOut, em.by = 'PA+run', em.algo = 'EMwmean',
+    metric.select = 'TSS', metric.select.thresh = NULL,
+    metric.select.dataset = 'validation', metric.eval = c('ROC', 'TSS', 'BOYCE'),
+    var.import = 0, nb.cpu = cfg$n_cpu, seed.val = cfg$seed)
+  if (!any(tss$validation >= cfg$ensemble_threshold, na.rm = TRUE)) {
+    stop('Ningún modelo supera el umbral del ensemble global. Revisar sin bajar el umbral automáticamente.')
+  }
+  myBiomodEM_global <- BIOMOD_EnsembleModeling(
+    bm.mod = myBiomodModelOut, em.by = 'all', em.algo = 'EMwmean',
+    metric.select = 'TSS', metric.select.thresh = cfg$ensemble_threshold,
+    metric.select.dataset = 'validation', metric.eval = c('ROC', 'TSS', 'BOYCE'),
+    var.import = 10, nb.cpu = cfg$n_cpu, seed.val = cfg$seed)
+  er <- as.data.frame(get_evaluations(myBiomodEM_runs))
+  eg <- as.data.frame(get_evaluations(myBiomodEM_global))
+  write.csv(er, 'evaluations_ensemble_runs.csv', row.names = FALSE)
+  write.csv(eg, 'evaluations_ensemble_global.csv', row.names = FALSE)
+  
+# 8. TABLAS TSS, BOYCE E IMPORTANCIA ---------------------------------------------
+
+  run_scores <- er %>% filter(metric.eval == 'TSS')
+  if (nrow(run_scores) != cfg$n_runs || any(!is.finite(run_scores$validation))) {
+    stop('No hay exactamente 10 TSS de ensemble en validación; revisar resultados.')
+  }
+  global_score <- eg %>% filter(metric.eval == 'TSS')
+  if (nrow(global_score) != 1) stop('Se esperaba un único ensemble global.')
+  summary_tss <- data.frame(
+    Species = sp,
+    `Ensemble TSS calibration (not independent)` = global_score$calibration,
+    `Mean TSS across 10 runs` = mean(run_scores$validation),
+    `SD TSS across 10 runs` = sd(run_scores$validation),
+    `Variance across 10 runs` = var(run_scores$validation),
+    check.names = FALSE)
+  boyce <- er %>% filter(metric.eval == 'BOYCE')
+  boyce_valid <- boyce$validation[is.finite(boyce$validation)]
+  summary_tss$`Mean Boyce across valid runs` <-
+    if (length(boyce_valid)) mean(boyce_valid) else NA_real_
+  summary_tss$`SD Boyce across valid runs` <-
+    if (length(boyce_valid) > 1) sd(boyce_valid) else NA_real_
+  summary_tss$`Number of valid Boyce runs` <- length(boyce_valid)
+  if (length(boyce_valid) != cfg$n_runs) {
+    warning('Boyce calculable en ', length(boyce_valid), '/', cfg$n_runs,
+            ' repeticiones; no reemplazar NA por cero.')
+  }
+  write.csv(boyce, 'Boyce_ensemble_runs.csv', row.names = FALSE)
+  write.csv(summary_tss, 'TSS_summary.csv', row.names = FALSE)
+  print(summary_tss)
+  # Alternativa explícita: medias de GLM/GBM/RF por RUN; no mezclar 30 como si fueran 10.
+  individual_run_means <- tss %>% group_by(run) %>%
+    summarise(mean_TSS = mean(validation), .groups = 'drop')
+  write.csv(individual_run_means, 'TSS_individual_models_mean_by_run.csv', row.names = FALSE)
+  write.csv(tss %>% group_by(algo) %>% summarise(
+    n_runs = n(), mean_TSS = mean(validation), sd_TSS = sd(validation),
+    variance_TSS = var(validation), .groups = 'drop'),
+    'TSS_by_algorithm.csv', row.names = FALSE)
+  vi <- as.data.frame(get_variables_importance(myBiomodEM_global))
+  vim <- as.data.frame(get_variables_importance(myBiomodModelOut))
+  write.csv(vi, 'variable_importance_ensemble_raw.csv', row.names = FALSE)
+  write.csv(vim, 'variable_importance_individual_raw.csv', row.names = FALSE)
+  ranking <- vi %>% group_by(expl.var) %>% summarise(
+    n_permutations = sum(is.finite(var.imp)),
+    mean_importance = mean(var.imp, na.rm = TRUE),
+    sd_importance = sd(var.imp, na.rm = TRUE), .groups = 'drop') %>%
+    filter(is.finite(mean_importance)) %>% arrange(desc(mean_importance))
+  if (!nrow(ranking)) stop('No hay importancia finita para el ensemble.')
+  ranking <- mutate(ranking, Species = sp, rank = row_number(), .before = 1)
+  write.csv(ranking, 'variable_importance_ranking.csv', row.names = FALSE)
+  top <- ranking %>% filter(mean_importance == max(mean_importance))
+  write.csv(top, 'most_important_variable.csv', row.names = FALSE)
+  print(top)
+  p <- ggplot(ranking, aes(x = reorder(expl.var, mean_importance), y = mean_importance)) +
+    geom_col(fill = '#357B86') +
+    geom_errorbar(aes(ymin = mean_importance - sd_importance,
+                     ymax = mean_importance + sd_importance), width = 0.2) +
+    coord_flip() + theme_bw() +
+    labs(title = sp, x = NULL, y = 'Permutation importance (mean ± SD)')
+  ggsave('variable_importance.png', p, width = 7, height = 4.5, dpi = 300)
+  pdf('response_curve_top_variable.pdf', width = 8, height = 5)
+  tryCatch(bm_PlotResponseCurves(bm.out = myBiomodEM_global,
+             show.variables = top$expl.var, fixed.var = 'median'), finally = dev.off())
+  myBiomodProj <- BIOMOD_Projection(bm.mod = myBiomodModelOut,
+    new.env = raster.final, proj.name = 'Current', models.chosen = 'all',
+    nb.cpu = cfg$n_cpu, seed.val = cfg$seed)
+  myBiomodForecast <- BIOMOD_EnsembleForecasting(bm.em = myBiomodEM_global,
+    bm.proj = myBiomodProj, models.chosen = 'all', metric.binary = 'TSS', nb.cpu = cfg$n_cpu)
+  saveRDS(list(models = myBiomodModelOut, ensemble_runs = myBiomodEM_runs,
+               ensemble_global = myBiomodEM_global, projection = myBiomodProj,
+               forecast = myBiomodForecast), 'biomod_objects.rds')
+}, finally = setwd(previous_wd))
+
+
+```
+
+
+# 9. CHECKING VALIDATION POINTS -----------------------------------------------
+```{r step_19}
+library(ggplot2)
+library(dplyr)
+
+cv_plot <- data.frame(
+  x = myResp.xy$x,
+  y = myResp.xy$y,
+  response = ifelse(myResp == 1, "Presence", "Pseudoabsence"),
+  RUN2 = cv[, 2],
+  RUN4 = cv[, 4]
+)
+
+cv_plot <- bind_rows(
+  cv_plot %>%
+    transmute(x, y, response,
+              run = "RUN 2",
+              set = case_when(
+                RUN2 == TRUE ~ "Training",
+                RUN2 == FALSE ~ "Validation",
+                TRUE ~ "Excluded"
+              )),
+  cv_plot %>%
+    transmute(x, y, response,
+              run = "RUN 4",
+              set = case_when(
+                RUN4 == TRUE ~ "Training",
+                RUN4 == FALSE ~ "Validation",
+                TRUE ~ "Excluded"
+              ))
+)
+
+ggplot(cv_plot, aes(x, y)) +
+  geom_point(
+    aes(colour = set, shape = response),
+    size = 1.8, alpha = 0.75
+  ) +
+  facet_wrap(~run, ncol = 1) +
+  coord_equal() +
+  theme_bw() +
+  labs(
+    title = "Spatial cross-validation — B. palmensis",
+    x = "UTM Easting",
+    y = "UTM Northing",
+    colour = "Dataset",
+    shape = "Record"
+  )
+```
+
+
+
+# 10. Map present-day suitability
+
+Load the continuous ensemble prediction, convert to 0–1 if necessary, mask to each island and export GeoTIFFs. Vegetation-derived boundaries may not exactly match coastlines. These maps represent predicted suitability, not observed occupancy.
+```{r plot_suitability_define_parameters_20}
+# 1. SELECT SPECIES
+# Select the species code below.
+spp <- "bherm"  # "bpalm", "brup" or "bherm"
+
+species_names <- c(
+  bpalm = "Bethencourtia palmensis",
+  brup  = "Bethencourtia rupicola",
+  bherm = "Bethencourtia hermosae"
+)
+
+islands <- list(
+  bpalm = c("LP", "TF"),
+  brup  = "LG",
+  bherm = "LG"
+)
+
+if (!spp %in% names(species_names)) {
+  stop("Especie no reconocida: ", spp)
+}
+
+sp <- species_names[[spp]]
+
+
+# 2. LOAD SUITABILITY RASTER
+pred <- rast(paste0(
+  "SDM_presente/", spp, "/", spp, "/proj_Current/",
+  "proj_Current_", spp, "_ensemble.tif"
+))
+
+print(names(pred))
+print(minmax(pred))
+
+# Select continuous ensemble suitability if multiple layers exist
+if (nlyr(pred) > 1) {
+  i <- grep("EMwmean", names(pred), ignore.case = TRUE)
+
+  if (length(i) != 1) {
+    stop("Select the continuous ensemble layer in names(pred).")
+  }
+
+  pred <- pred[[i]]
+}
+
+# Convert BIOMOD2 predictions from 0–1000 to 0–1 when necessary
+maxval <- global(pred, "max", na.rm = TRUE)[1, 1]
+
+if (maxval > 1 && maxval <= 1000) {
+  pred <- pred / 1000
+}
+
+if (maxval > 1000) {
+  stop("Unexpected suitability values. Check the raster scale.")
+}
+
+
+# 3. DEFINE COLOURS
+# Low suitability = beige; high suitability = dark green
+cols <- colorRampPalette(c(
+  "#F2EFE6",
+  "#DCE6C8",
+  "#A8C98A",
+  "#65A85B",
+  "#257A42",
+  "#14532D"
+))(100)
+
+
+```
+
+```{r plot_suitability_plot_each_island_and_save_21}
+
+for (island in islands[[spp]]) {
+
+  # Load island polygons
+  boundary <- vect(cfg$masks[[island]])
+  boundary <- project(boundary, crs(pred))
+
+  # Merge polygons to remove internal vegetation boundaries
+  boundary <- aggregate(boundary)
+
+  # Crop suitability to island
+  suitability <- mask(crop(pred, boundary), boundary)
+
+  # Save suitability raster
+  writeRaster(
+    suitability,
+    paste0("SDM_presente/", spp, "/",
+           spp, "_", island, ".tif"),
+    overwrite = TRUE
+  )
+
+  # Open PDF
+  pdf(
+    paste0("SDM_presente/", spp, "/",
+           spp, "_", island, "_suitability.pdf"),
+    width = 8,
+    height = 10
+  )
+
+  # Plot suitability
+  plot(
+    suitability,
+    col = cols,
+    range = c(0, 1),
+    main = "",
+    axes = FALSE,
+    mar = c(3, 3, 6, 5),
+    plg = list(title = "")
+  )
+
+  # External island outline
+  plot(boundary, add = TRUE, border = "black", lwd = 1.2)
+
+  # Scientific name in italics
+  mtext(
+    sp,
+    side = 3,
+    line = 0,
+    font = 3,
+    cex = 1.2
+  )
+
+  # Close PDF
+  dev.off()
+
+  # Also display map in RStudio
+  plot(
+    suitability,
+    col = cols,
+    range = c(0, 1),
+    main = "",
+    axes = FALSE,
+    mar = c(3, 3, 6, 5),
+    plg = list(title = "")
+  )
+
+  plot(boundary, add = TRUE, border = "black", lwd = 1.2)
+  mtext(sp, side = 3, line = 0, font = 3, cex = 1.2)
+}
+```
+
+# 11. Summarise model performance across species
+
+Run after fitting all three species. Calibration areas differ, so comparisons of TSS among species require caution.
+```{r table_suppl_22}
+files <- file.path(cfg$out, names(predictors), 'TSS_summary.csv')
+files <- files[file.exists(files)]
+table_all <- bind_rows(lapply(files, function(f) read.csv(f, check.names = FALSE)))
+write.csv(table_all, file.path(cfg$out, 'TSS_all_species.csv'), row.names = FALSE)
+print(table_all)
+top_files <- file.path(cfg$out, names(predictors), 'most_important_variable.csv')
+top_files <- top_files[file.exists(top_files)]
+write.csv(bind_rows(lapply(top_files, read.csv)),
+          file.path(cfg$out, 'most_important_variables_all_species.csv'), row.names = FALSE)
+
+```
+
+# Calculate overlap between brup and bherm 
+
+Calculate Schoener's D and Warren's I on continuous ensemble suitability maps over a common geographic domain. Neither requires a binary suitability threshold.
+
+```{r step_23}
+
+# 1. LOAD ENSEMBLE SUITABILITY MAPS
+rup <- terra::rast(
+  "SDM_presente/brup/brup/proj_Current/proj_Current_brup_ensemble.tif"
+)
+
+herm <- terra::rast(
+  "SDM_presente/bherm/bherm/proj_Current/proj_Current_bherm_ensemble.tif"
+)
+
+# Check that each file contains one suitability layer
+stopifnot(terra::nlyr(rup) == 1, terra::nlyr(herm) == 1)
+
+# 2. ALIGN BOTH MAPS
+# Reproject if necessary, otherwise resample to the same grid
+if (!terra::same.crs(rup, herm)) {
+  herm <- terra::project(herm, rup, method = "bilinear")
+} else if (!terra::compareGeom(rup, herm, stopOnError = FALSE)) {
+  herm <- terra::resample(herm, rup, method = "bilinear")
+}
+
+# 3. CONVERT SUITABILITY TO 0-1 IF NECESSARY
+if (terra::global(rup, "max", na.rm = TRUE)[1, 1] > 1) {
+  rup <- rup / 1000
+}
+
+if (terra::global(herm, "max", na.rm = TRUE)[1, 1] > 1) {
+  herm <- herm / 1000
+}
+
+# 4. USE THE SAME GEOGRAPHICAL AREA FOR BOTH SPECIES
+valid <- is.finite(rup) & is.finite(herm)
+
+rup <- terra::ifel(valid, rup, NA)
+herm <- terra::ifel(valid, herm, NA)
+
+# 5. EXTRACT CONTINUOUS SUITABILITY VALUES
+r <- terra::values(rup, mat = FALSE)
+h <- terra::values(herm, mat = FALSE)
+
+keep <- is.finite(r) & is.finite(h)
+
+r <- r[keep]
+h <- h[keep]
+
+if (!length(r) || any(r < 0) || any(h < 0) ||
+    sum(r) <= 0 || sum(h) <= 0) {
+  stop("Invalid or empty suitability distributions.")
+}
+
+# 6. NORMALIZE SUITABILITY DISTRIBUTIONS
+# Each species' suitability values sum to 1
+p <- r / sum(r)
+q <- h / sum(h)
+
+# 7. SCHOENER'S D
+schoener_D <- 1 - 0.5 * sum(abs(p - q))
+
+# 8. WARREN'S I
+warren_I <- 1 - 0.5 * sum(
+  (sqrt(p) - sqrt(q))^2
+)
+
+# 9. RESULTS
+results_overlap <- data.frame(
+  Species_1 = "Bethencourtia rupicola",
+  Species_2 = "Bethencourtia hermosae",
+  Schoener_D = round(schoener_D, 4),
+  Warren_I = round(warren_I, 4)
+)
+
+print(results_overlap)
+
+# 10. SAVE RESULTS
+write.csv(
+  results_overlap,
+  "SDM_presente/Bethencourtia_continuous_overlap.csv",
+  row.names = FALSE
+)
+
+```
+The indices quantify geographic similarity of normalized suitability, not niche equivalency in environmental space. The independently fitted models use different predictor sets; interpret comparisons accordingly.
